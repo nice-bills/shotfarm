@@ -1,0 +1,4 @@
+# Deployment ids recorded by farm.py. Local only: the tool's output is the record
+# for the blog post. Never commit this file or the service URLs it points at.
+.deployments.json
+.deployments.json.tmp
