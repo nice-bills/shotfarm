@@ -40,7 +40,7 @@ A render farm for long-form open AI video: render every shot of a film **at the 
 | Animate old photos with sound | MyHeritage Deep Nostalgia (2021) |
 | Generic agents / RAG / code review / trading bots | On Nosana's own published idea list, so this is what everyone builds |
 
-Rule from the hackathon-filter process: **one sponsor at the centre (Nosana)**. Don't bolt on Arweave or MEXC just to improve the odds.
+Update Dec 2026: shortlisted for the Decentralized Compute Track (Round 2). Nosana progress update with deployment ID due **Jan 5 2027**; round ends Feb 27 2027. The user wants sellable prizes (AR, MX), so Arweave is now integrated *deeply* (content-addressed shot cache + film manifest, see docs/ambitious-plan.md and docs/core-spec.md). MEXC is only a read-only price quote; never trading. Still don't bolt anything on shallowly.
 
 ## Repo layout
 
