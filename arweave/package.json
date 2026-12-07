@@ -1,0 +1,19 @@
+{
+  "name": "shotfarm-arweave-helper",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Signs and uploads ShotFarm shot files to Arweave (used by shotfarm/arweave_store.py)",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "echo \"Arweave integration tests live in ../tests/test_arweave_store.py\" && exit 0"
+  },
+  "dependencies": {
+    "arweave": "1.15.7"
+  },
+  "devDependencies": {
+    "arlocal": "1.1.66"
+  }
+}
