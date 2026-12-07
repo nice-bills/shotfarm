@@ -4,6 +4,35 @@ ShotFarm only needs a list of ComfyUI endpoints. On Nosana, each endpoint is a d
 
 ## Deploy
 
+The scripted way (recommended): `nosana/farm.py` creates and, more importantly,
+stops deployments for you.
+
+```bash
+export NOSANA_API_KEY=nos_...          # Account -> API Keys; deployments:read + deployments:write
+
+python3 nosana/farm.py up --count 4 --market nvidia-5090 --timeout-min 60
+python3 nosana/farm.py status
+python3 nosana/farm.py down            # stops everything it created, waits for STOPPED
+```
+
+- `up` uses strategy **Simple**, replicas 1, a timeout, `autostart`, and waits
+  until the deployment reports a healthy endpoint before writing the URLs into
+  `farm.yaml`. It prints the deployment ids (keep them: they are proof of work
+  for the blog post) and the worst-case cost, and refuses a run above `--max-usd`.
+- `down` stops the union of the ids in `nosana/.deployments.json` and any
+  deployment named `shotfarm-...`, so a crashed `up` cannot leak a GPU. Running
+  it twice is safe.
+- `--dry-run` prints the exact request bodies and calls nothing.
+- The API key is read from `NOSANA_API_KEY` only; it is never printed or written
+  to disk. `nosana/.deployments.json` and `farm.yaml` are gitignored.
+
+Endpoint shapes, auth and the source links behind all of this:
+[`API_NOTES.md`](./API_NOTES.md). The H3 container itself is
+[`h3-i2v-job.json`](./h3-i2v-job.json), copied from the `minimax-h3-i2v-32gb`
+template.
+
+By hand, in the dashboard:
+
 1. Open the template: <https://deploy.nosana.com/deployments/create/?template=minimax-h3-i2v-32gb>
 2. GPU: **RTX 5090** (recommended by Nosana for H3) or RTX PRO 6000.
 3. Strategy: **Simple**, replicas = 1 per deployment, and a timeout that fits the experiment (e.g. 1–2 h). The default "Infinite" strategy restarts forever and burns credits.
@@ -19,7 +48,8 @@ You can also do this from an AI assistant with the [Nosana MCP server](https://l
 claude mcp add --transport http nosana https://api.nosana.com/mcp
 ```
 
-The REST API does the same with an API key: `POST https://api.nosana.com/deployments/{id}/stop`.
+The REST API does the same with an API key: `POST https://api.nosana.com/deployments/{id}/stop`
+(that is exactly what `farm.py down` loops over).
 
 ## Budget
 
