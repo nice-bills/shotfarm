@@ -529,6 +529,7 @@ def test_arweave_store_through_cache_renders_once(store: ArweaveStore, gateway: 
         key, clip = first.keyframe_node(node.url, 0)
         assert node.prompts == 1  # the mock GPU did the work
         assert clip.is_file() and clip.suffix == ".png"
+        assert first.cache.flush() == {}  # uploads run in the background; finish() waits the same way
 
         _mine(gateway)
         # A fresh cache: the second run has to read the shot back from ArLocal.

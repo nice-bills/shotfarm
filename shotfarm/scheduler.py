@@ -56,7 +56,8 @@ def run_pool(
 ) -> RunResult:
     """Run the jobs over the pool. With a budget, every finished job is charged and the pool
     stops dispatching the moment a charge would pass the cap; the jobs left in the queue fail
-    with that reason instead of starting work nobody can pay for."""
+    with that reason instead of starting work nobody can pay for. Jobs are charged when they
+    finish, so up to one job per GPU already running can overshoot the cap: a known limit."""
     if not endpoints:
         raise ValueError("no endpoints")
     q: queue.Queue[Job] = queue.Queue()

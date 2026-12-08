@@ -99,6 +99,22 @@ def test_render_records_the_quote_and_stays_inside_the_cap(tmp_path, mexc_url):
             n.close()
 
 
+def test_default_strategy_with_a_cap_charges_the_draft_pass(tmp_path, mexc_url):
+    """draft-parallel is the default: the cap must price it, and the serial drafts must be charged."""
+    nodes = [MockNode(render_seconds=0.05) for _ in range(2)]
+    try:
+        farm = _farm(tmp_path, nodes, max_usd=5.0)
+        out = tmp_path / "out"
+        cli.main(["render", str(STORY), "--farm", str(farm), "--gpus", "2",
+                  "--store", str(tmp_path / "store"), "--out", str(out), "--base-url", mexc_url])
+        rep = json.loads((out / "draft-parallel" / "draft-parallel.report.json").read_text())
+        assert "draft-parallel" in rep["quote"]["strategies"]
+        assert 0 < rep["budget"]["spent_usd"] <= 5.0
+    finally:
+        for n in nodes:
+            n.close()
+
+
 def test_render_refuses_a_quote_over_max_usd(tmp_path, mexc_url):
     nodes = [MockNode(render_seconds=0.05)]
     try:

@@ -11,7 +11,7 @@ from .budget import Budget
 from .graph import node_key
 from .storyboard import Segment, Storyboard
 from .store import Store
-from .strategies import (Renderer, Templates, _final_pass, _last_frame, finish)
+from .strategies import (Renderer, Templates, _final_pass, _last_frame, charge_serial, finish)
 
 LOG = logging.getLogger("shotfarm.manifest")
 
@@ -116,8 +116,12 @@ def edit(manifest: dict, shot: int, prompt: str, seed: int | None = None, *, sto
     else:
         drafts[shot] = r.segment_node(endpoints[0], seg, "draft", "draft", kind="draft", keys=keys)
     t_draft = time.time() - t0
+    charge_serial(budget, t_draft, len(endpoints), "the re-draft")
 
-    res, shot_keys = _final_pass(r, endpoints, drafts, log, budget)
+    try:
+        res, shot_keys = _final_pass(r, endpoints, drafts, log, budget)
+    finally:
+        r.cache.flush()  # keep paid renders even when the final pass fails
     result = {"clips": [res.results[f"seg{s.index}"][1] for s in sb.segments],
               # The re-draft is a paid render too: a stages block without it understates the edit.
               "stages": {"draft": t_draft, "final": res.wall_seconds, "total": t_draft + res.wall_seconds},

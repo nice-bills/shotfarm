@@ -196,14 +196,28 @@ def parallel_keyframes(r: Renderer, endpoints: list[str], log=print, budget: Bud
             "renderer": r, "shot_keys": [res.results[f"seg{s.index}"][0] for s in r.sb.segments]}
 
 
-def _animatic_drafts(r: Renderer, ep: str) -> list[tuple[str, Path]]:
+def charge_serial(budget: Budget | None, seconds: float, gpus: int, what: str) -> None:
+    """Book serial work outside run_pool. Every rented node bills while one of them drafts, so the
+    wall time is charged once per GPU; past the cap the run stops before the next paid step."""
+    if budget is None:
+        return
+    budget.book(seconds * gpus)
+    if budget.exhausted:
+        raise RuntimeError(f"budget cap ${budget.max_usd:.2f} reached during {what}")
+
+
+def _animatic_drafts(r: Renderer, ep: str, budget: Budget | None = None, gpus: int = 1) -> list[tuple[str, Path]]:
     """Cheap sequential pass that fixes motion + sound for the whole film."""
+    t = time.time()
     kf0 = r.keyframe_node(ep, 0)
+    charge_serial(budget, time.time() - t, gpus, "the first keyframe")
     drafts: list[tuple[str, Path]] = []
     for seg in r.sb.segments:
+        t = time.time()
         first = kf0 if not drafts else _last_frame(r, *drafts[-1], r.dir / "draft_frames" / f"{seg.index}.png")
         seg.first_frame = str(first[1])
         drafts.append(r.segment_node(ep, seg, "draft", "draft", kind="draft", keys={"FIRST_FRAME": first[0]}))
+        charge_serial(budget, time.time() - t, gpus, f"draft {seg.index}")
     return drafts
 
 
@@ -287,7 +301,7 @@ def _final_pass(r: Renderer, endpoints: list[str], drafts: list[tuple[str, Path]
 
 def draft_then_parallel(r: Renderer, endpoints: list[str], log=print, budget: Budget | None = None) -> dict:
     t0 = time.time()
-    drafts = _animatic_drafts(r, endpoints[0])
+    drafts = _animatic_drafts(r, endpoints[0], budget, len(endpoints))
     t_draft = time.time() - t0
     res, shot_keys = _final_pass(r, endpoints, drafts, log, budget)
     return {"clips": [res.results[f"seg{s.index}"][1] for s in r.sb.segments],

@@ -88,6 +88,9 @@ def _run_quote(cfg: dict, segments: int, gpus: int, base_url: str) -> dict:
     return quote(segments, gpus=gpus,
                  usd_per_gpu_hour=float(cfg.get("usd_per_gpu_hour", 0.48)),
                  cold_start_seconds=float(cfg.get("cold_start_seconds", 240)),
+                 render_seconds_per_segment=float(cfg.get("render_seconds_per_segment", 120)),
+                 # Without a draft estimate the quote has no draft-parallel plan to check the cap against.
+                 draft_seconds_per_segment=float(cfg.get("draft_seconds_per_segment", 30)),
                  base_url=base_url)
 
 
@@ -129,7 +132,10 @@ def cmd_render(a):
     _check_cap(budget, priced, a.strategy, len(endpoints))
     r = Renderer(sb, Templates(**cfg.get("templates", {})), work,
                  store=_store(a.store, a.owner), model=cfg.get("model", ""))
-    result = STRATEGIES[a.strategy](r, endpoints, budget=budget)
+    try:
+        result = STRATEGIES[a.strategy](r, endpoints, budget=budget)
+    finally:
+        r.cache.flush()  # a failed run must not throw away shots it already paid to render
     rep = finish(result, work, a.strategy, float(cfg.get("usd_per_gpu_hour", 0.48)), a.crossfade,
                  float(cfg.get("cold_start_seconds", 240)), quote=priced, budget=budget)
     rep.pop("timeline")
