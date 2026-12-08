@@ -103,8 +103,18 @@ def test_draft_parallel_guides_segments_and_cuts_the_guide(nodes, tmp_path):
     res = STRATEGIES["draft-parallel"](Renderer(sb, TEMPLATES, tmp_path), [n.url for n in nodes], log=lambda *_: None)
     assert sb.segments[0].guide_clip is None and sb.segments[0].frames == 124
     assert sb.segments[1].frames == 141 and (141 - 5) % 17 == 0
-    assert abs(media.duration(sb.segments[1].guide_clip) - 22 / 24) < 0.1
-    assert abs(media.duration(res["clips"][1]) - 119 / 24) < 0.1
+    # Exactly GUIDE_FRAMES of guide, and base - 5 kept once it is cut: a time-based cut
+    # rounded 22/24 s up and left base - 6, which shifted every anchor after it.
+    assert media.frame_count(sb.segments[1].guide_clip) == 22
+    assert media.frame_count(res["clips"][1]) == 119
+
+
+def test_draft_parallel_warns_when_a_draft_is_not_the_nominal_length(nodes, tmp_path):
+    """Timings come from nominal frames, so a draft of another length must be named, not papered over."""
+    sb = load(ROOT / "examples" / "storyboard.yaml")
+    msgs = []
+    STRATEGIES["draft-parallel"](Renderer(sb, TEMPLATES, tmp_path), [n.url for n in nodes[:2]], log=msgs.append)
+    assert any("[warn] draft 0 is 120 frames" in m for m in msgs)  # the mock renders 5 s, not 124 frames
 
 
 def test_pool_retries_on_another_node():

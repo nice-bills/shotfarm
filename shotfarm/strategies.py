@@ -27,9 +27,10 @@ from pathlib import Path
 from typing import Callable
 
 from . import media
+from .budget import Budget
 from .cache import Cache
 from .comfy import ComfyClient
-from .graph import r4, template_hash
+from .graph import template_hash
 from .scheduler import Job, RunResult, run_pool
 from .storyboard import Segment, Storyboard, frames_for
 from .store import Store
@@ -126,7 +127,8 @@ class Renderer:
 
         def produce() -> Path:
             out = self._run(endpoint, template, dict(values), uploads, self.dir / tag / f"seg_{seg.index:03d}.mp4")
-            return media.trim_head(out, GUIDE_FRAMES / self.sb.fps) if "GUIDE_CLIP" in uploads else out
+            # Frame count, not seconds: 22/24 s cut by time loses 23 frames.
+            return media.trim_frames(out, GUIDE_FRAMES, self.sb.fps) if "GUIDE_CLIP" in uploads else out
 
         return self.cache.node(kind or _KIND[template], recipe, parents, produce)
 
@@ -137,12 +139,17 @@ class Renderer:
 _LAST, _FIRST = {"op": "frame", "at": "last"}, {"op": "frame", "at": "first"}
 
 
-def _keyframes_parallel(r: Renderer, endpoints: list[str], log) -> RunResult:
+def _require(res: RunResult, what: str) -> None:
+    """Fail loudly, quoting the scheduler's stop reason so a budget stop is not read as a broken node."""
+    if res.failed:
+        raise RuntimeError(f"{what} failed: {res.failed}" + (f" ({res.stop_reason})" if res.stop_reason else ""))
+
+
+def _keyframes_parallel(r: Renderer, endpoints: list[str], log, budget: Budget | None) -> RunResult:
     n = len(r.sb.keyframes)
     jobs = [Job(f"kf{i}", (lambda ep, i=i: r.keyframe_node(ep, i))) for i in range(n)]
-    res = run_pool(jobs, endpoints, log=log)
-    if res.failed:
-        raise RuntimeError(f"keyframes failed: {res.failed}")
+    res = run_pool(jobs, endpoints, log=log, budget=budget)
+    _require(res, "keyframes")
     return res
 
 
@@ -150,24 +157,30 @@ def _last_frame(r: Renderer, key: str, clip: Path, dest: Path) -> tuple[str, Pat
     return r.cache.node("frame", _LAST, [key], lambda: media.extract_frame(clip, dest))
 
 
-def sequential(r: Renderer, endpoints: list[str], log=print) -> dict:
+def sequential(r: Renderer, endpoints: list[str], log=print, budget: Budget | None = None) -> dict:
     ep = endpoints[0]
     t0 = time.time()
-    kf0 = r.keyframe_node(ep, 0)
+    # One job at a time on one node, but still through run_pool so the budget is charged.
+    kf0 = run_pool([Job("kf0", lambda e: r.keyframe_node(e, 0))], [ep], log=log, budget=budget)
+    _require(kf0, "keyframe 0")
     clips, keys, prev = [], [], None
     for seg in r.sb.segments:
-        first = kf0 if prev is None else _last_frame(r, prev[0], prev[1], r.dir / "seq_frames" / f"{seg.index}.png")
+        first = kf0.results["kf0"] if prev is None else _last_frame(
+            r, prev[0], prev[1], r.dir / "seq_frames" / f"{seg.index}.png")
         seg.first_frame = str(first[1])
-        prev = r.segment_node(ep, seg, "i2v", "sequential", keys={"FIRST_FRAME": first[0]})
+        res = run_pool([Job(f"seg{seg.index}", lambda e, s=seg, f=first: r.segment_node(
+            e, s, "i2v", "sequential", keys={"FIRST_FRAME": f[0]}))], [ep], log=log, budget=budget)
+        _require(res, f"segment {seg.index}")
+        prev = res.results[f"seg{seg.index}"]
         keys.append(prev[0])
         clips.append(prev[1])
         log(f"[seq] segment {seg.index} done at {time.time() - t0:.1f}s")
     return {"clips": clips, "stages": {"total": time.time() - t0}, "gpus": 1, "renderer": r, "shot_keys": keys}
 
 
-def parallel_keyframes(r: Renderer, endpoints: list[str], log=print) -> dict:
+def parallel_keyframes(r: Renderer, endpoints: list[str], log=print, budget: Budget | None = None) -> dict:
     t0 = time.time()
-    kf = _keyframes_parallel(r, endpoints, log)
+    kf = _keyframes_parallel(r, endpoints, log, budget)
     t_kf = time.time() - t0
     for seg in r.sb.segments:
         seg.first_frame = str(kf.results[f"kf{seg.index}"][1])
@@ -175,9 +188,8 @@ def parallel_keyframes(r: Renderer, endpoints: list[str], log=print) -> dict:
     jobs = [Job(f"seg{s.index}", (lambda ep, s=s: r.segment_node(
         ep, s, "fl2v", "parallel", keys={"FIRST_FRAME": kf.results[f"kf{s.index}"][0],
                                          "LAST_FRAME": kf.results[f"kf{s.index + 1}"][0]}))) for s in r.sb.segments]
-    res = run_pool(jobs, endpoints, log=log)
-    if res.failed:
-        raise RuntimeError(f"segments failed: {res.failed}")
+    res = run_pool(jobs, endpoints, log=log, budget=budget)
+    _require(res, "segments")
     return {"clips": [res.results[f"seg{s.index}"][1] for s in r.sb.segments],
             "stages": {"keyframes": t_kf, "segments": res.wall_seconds, "total": time.time() - t0},
             "gpus": len(endpoints), "timeline": [e.__dict__ for e in kf.timeline + res.timeline],
@@ -195,77 +207,89 @@ def _animatic_drafts(r: Renderer, ep: str) -> list[tuple[str, Path]]:
     return drafts
 
 
-def _final_pass(r: Renderer, endpoints: list[str], drafts: list[tuple[str, Path]], log) -> tuple[RunResult, list[str]]:
+def _final_pass(r: Renderer, endpoints: list[str], drafts: list[tuple[str, Path]], log,
+                budget: Budget | None = None) -> tuple[RunResult, list[str]]:
     """Slice anchors out of the drafts, then render every segment at once.
 
     A guided segment generates base + 17 frames to stay on H3's grid and keeps base - 5 once the
-    guide is cut, so the anchor windows drift 5 frames earlier per join. Each window is computed
-    on the drafts' nominal timeline (from frame counts, no ffprobe) and cut from just the drafts
-    it overlaps, so an anchor depends only on those drafts: editing one draft leaves the rest alone.
+    22 guide frames are cut, so the anchor windows are computed on that shorter timeline and drift
+    5 frames earlier per join. Each window is cut from just the drafts it overlaps, so an anchor
+    depends only on those drafts: editing one draft leaves the rest alone. Windows and pins are
+    frame indices, so nothing here can round a 22-frame guide into 23.
     """
     fps = r.sb.fps
-    guide_s = GUIDE_FRAMES / fps
-    spans, t0 = [], 0.0
-    for seg in r.sb.segments:
-        spans.append((t0, t0 + frames_for(seg.seconds, fps) / fps))
-        t0 = spans[-1][1]
+    nominal = [frames_for(seg.seconds, fps) for seg in r.sb.segments]
+    real = [media.frame_count(clip, fps) for _, clip in drafts]
+    for i, (want, got) in enumerate(zip(nominal, real)):
+        # Timings below come from nominal frames; a draft that really is another length would pin
+        # at a clamped frame while the next guide still starts at the nominal time. Say so.
+        if abs(got - want) > 1:
+            log(f"[warn] draft {i} is {got} frames, not the nominal {want}: the join after it may jump")
+    starts, end = [], 0
+    for n in nominal:
+        starts.append(end)
+        end += n
+    spans = [(s, s + n) for s, n in zip(starts, nominal)]
 
-    def point(at: float) -> tuple[int, float]:
+    def point(at: int) -> tuple[int, int]:
+        """Which draft a frame of the animatic timeline sits in, and its index inside that draft."""
         j = next((j for j, (a, b) in enumerate(spans) if a <= at < b), len(spans) - 1)
-        return j, r4(at - spans[j][0])
+        return j, at - spans[j][0]
 
-    def frame_node(kind: str, at: float, dest: Path) -> tuple[str, Path]:
+    def frame_node(kind: str, at: int, dest: Path) -> tuple[str, Path]:
         j, local = point(at)
-        return r.cache.node(kind, {"op": "frame_at", "t": local}, [drafts[j][0]], lambda: media.extract_frame_at(
-            drafts[j][1], min(local, max(media.duration(drafts[j][1]) - 1 / fps, 0)), dest))  # clamp: real drafts may run short
+        local = min(local, max(real[j] - 1, 0))   # a short draft clamps here; the warning above explains it
+        return r.cache.node(kind, {"op": "frame_at", "frame": local}, [drafts[j][0]],
+                            lambda: media.extract_frame_at(drafts[j][1], local, dest))
 
-    def guide_node(start: float, i: int) -> tuple[str, Path]:
-        end = start + guide_s
-        wins = [(j, r4(max(start, a) - a), r4(min(end, b) - max(start, a))) for j, (a, b) in enumerate(spans)
-                if min(end, b) - max(start, a) > 1e-6]
+    def guide_node(end: int, i: int) -> tuple[str, Path]:
+        start = end - GUIDE_FRAMES
+        wins = [(j, max(start, a) - a, min(end, b) - max(start, a)) for j, (a, b) in enumerate(spans)
+                if min(end, b) - max(start, a) > 0]
         dest = r.dir / "anchors" / f"{i}_guide.mp4"
 
         def produce() -> Path:
             pieces = []
             for n, (j, ls, dur) in enumerate(wins):
-                ls = min(ls, max(media.duration(drafts[j][1]) - dur, 0))
-                pieces.append(media.cut(drafts[j][1], dest if len(wins) == 1 else dest.with_suffix(f".{n}.mp4"), ls, dur))
+                ls = min(ls, max(real[j] - dur, 0))
+                pieces.append(media.cut_frames(drafts[j][1], dest if len(wins) == 1 else dest.with_suffix(f".{n}.mp4"),
+                                               ls, dur, fps))
             return pieces[0] if len(pieces) == 1 else media.stitch(pieces, dest)
 
-        return r.cache.node("anchor_guide", {"op": "cut", "windows": [[ls, d] for _, ls, d in wins]},
+        return r.cache.node("anchor_guide",
+                            {"op": "cut_frames", "fps": fps, "windows": [[ls, d] for _, ls, d in wins]},
                             [drafts[j][0] for j, _, _ in wins], produce)
 
     keys: dict[int, dict[str, str]] = {}
-    t = 0.0
+    t = 0
     for seg in r.sb.segments:
-        base = frames_for(seg.seconds, fps)
+        base = nominal[seg.index]
         if seg.index == 0:
             seg.frames, kept = base, base
-            fk, fp = frame_node("frame", 0.0, r.dir / "anchors" / "0_first.png")
+            fk, fp = frame_node("frame", 0, r.dir / "anchors" / "0_first.png")
             seg.first_frame, seg.guide_clip, keys[0] = str(fp), None, {"FIRST_FRAME": fk}
         else:
             seg.frames, kept = base + 17, base - 5
-            gk, gp = guide_node(t - guide_s, seg.index)
+            gk, gp = guide_node(t, seg.index)
             seg.first_frame, seg.guide_clip, keys[seg.index] = None, str(gp), {"GUIDE_CLIP": gk}
-        t += kept / fps
-        lk, lp = frame_node("anchor_last", t - 1 / fps, r.dir / "anchors" / f"{seg.index}_last.png")
+        t += kept
+        lk, lp = frame_node("anchor_last", t - 1, r.dir / "anchors" / f"{seg.index}_last.png")
         seg.last_frame = str(lp)
         keys[seg.index]["LAST_FRAME"] = lk
 
     # Segment 0 has nothing before it to be guided by.
     jobs = [Job(f"seg{s.index}", (lambda ep, s=s: r.segment_node(
         ep, s, "final" if s.guide_clip else "fl2v", "final", kind="final", keys=keys[s.index]))) for s in r.sb.segments]
-    res = run_pool(jobs, endpoints, log=log)
-    if res.failed:
-        raise RuntimeError(f"segments failed: {res.failed}")
+    res = run_pool(jobs, endpoints, log=log, budget=budget)
+    _require(res, "segments")
     return res, [res.results[f"seg{s.index}"][0] for s in r.sb.segments]
 
 
-def draft_then_parallel(r: Renderer, endpoints: list[str], log=print) -> dict:
+def draft_then_parallel(r: Renderer, endpoints: list[str], log=print, budget: Budget | None = None) -> dict:
     t0 = time.time()
     drafts = _animatic_drafts(r, endpoints[0])
     t_draft = time.time() - t0
-    res, shot_keys = _final_pass(r, endpoints, drafts, log)
+    res, shot_keys = _final_pass(r, endpoints, drafts, log, budget)
     return {"clips": [res.results[f"seg{s.index}"][1] for s in r.sb.segments],
             "stages": {"draft": t_draft, "final": res.wall_seconds, "total": time.time() - t0},
             "gpus": len(endpoints), "timeline": [e.__dict__ for e in res.timeline],
@@ -280,7 +304,8 @@ STRATEGIES = {
 
 
 def finish(result: dict, workdir: Path, name: str, usd_per_gpu_hour: float, crossfade: float,
-           cold_start_seconds: float = 240) -> dict:
+           cold_start_seconds: float = 240, *, quote: dict | None = None,
+           budget: Budget | None = None) -> dict:
     film = media.stitch(result["clips"], workdir / f"{name}.mp4", crossfade=crossfade)
     total = result["stages"]["total"]
     report = {
@@ -295,9 +320,20 @@ def finish(result: dict, workdir: Path, name: str, usd_per_gpu_hour: float, cros
         "seams": media.seam_report(result["clips"]),
         "timeline": result.get("timeline", []),
     }
+    if quote:
+        report["quote"] = quote
+    if budget is not None:
+        report["budget"] = budget.as_dict()
     if "renderer" in result:
         from . import manifest  # late: manifest imports this module for edit()
+        cache = result["renderer"].cache
+        cache.flush()  # the manifest needs every upload's ref before it is written
+        if cache.upload_errors:
+            print(f"[warn] {len(cache.upload_errors)} node(s) rendered but not stored: "
+                  "their refs are missing from the manifest (see cache.upload_failures)")
         m = manifest.record(result, workdir, name)
-        report.update(film_id=m["id"], cache=result["renderer"].cache.summary())
+        report.update(film_id=m["id"], cache=cache.summary())
+        if m.get("store_error"):
+            report["film_store_error"] = m["store_error"]
     (workdir / f"{name}.report.json").write_text(json.dumps(report, indent=2, default=str))
     return report

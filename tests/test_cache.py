@@ -7,6 +7,7 @@ from __future__ import annotations
 import itertools
 import shutil
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -193,6 +194,57 @@ def test_cache_counts_hits_and_misses(tmp_path):
     assert c.summary()["by_kind"] == {"frame": {"hits": 1, "misses": 1}}
 
 
+class _Remote:
+    """A store as slow and unreliable as a remote gateway on a bad day."""
+
+    def __init__(self, delay: float = 0.0, fail: bool = False):
+        self.delay, self.fail = delay, fail
+        self.puts: list[str] = []       # every attempted upload
+        self.refs: dict[str, str] = {}  # key -> ref for the ones that worked
+
+    def get(self, key: str, dest_dir: Path) -> Path | None:
+        return None
+
+    def ref(self, key: str) -> str | None:
+        return self.refs.get(key)
+
+    def put(self, key: str, path: Path, meta: dict) -> str:
+        time.sleep(self.delay)
+        self.puts.append(key)
+        if self.fail:
+            raise OSError("gateway said no")
+        self.refs[key] = f"ref/{key[:8]}"
+        return self.refs[key]
+
+
+def test_cache_uploads_without_blocking_the_caller(tmp_path):
+    store = _Remote(delay=0.3)
+    c = Cache(store, tmp_path)
+    t0 = time.time()
+    for i in range(4):
+        c.node("frame", {"op": "i", "n": i}, [], lambda i=i: _file(tmp_path, f"o{i}.png", b"x"))
+    # Four 0.3 s uploads; a GPU would have sat idle for 1.2 s if put ran on this thread.
+    assert time.time() - t0 < 0.3
+    assert c.flush() == {} and len(c.uploaded) == 4 and len(store.puts) == 4
+    assert c.summary()["uploads"] == 4 and c.summary()["upload_failures"] == {}
+
+
+def test_a_failed_upload_never_re_renders_a_shot(nodes, tmp_path):
+    store = _Remote(fail=True)
+    sb = load(ROOT / "examples" / "storyboard.yaml")
+    r = Renderer(sb, TEMPLATES, tmp_path / "w", store=store)
+    result = STRATEGIES["parallel"](r, [n.url for n in nodes[:2]], log=quiet)
+    rep = finish(result, tmp_path / "w", "parallel", usd_per_gpu_hour=0.48, crossfade=0.0)
+    # 7 keyframes + 6 segments, each rendered once: a failed put is a missing ref, not a failed render.
+    assert jobs_sent(nodes) == 13
+    assert rep["cache"]["misses"] == 13 and rep["cache"]["hits"] == 0
+    assert len(rep["cache"]["upload_failures"]) == 13 and len(store.puts) == 14  # 13 nodes + film.json
+    m = manifest.load(tmp_path / "w" / "film.json")
+    assert all(n["ref"] is None for n in m["nodes"].values())
+    assert all(s["ref"] is None for s in m["shots"])   # reported as missing, not hidden
+    assert rep["film_store_error"]                     # the film itself could not be stored either
+
+
 # ------------------------------------------------- cached rendering end to end
 @pytest.mark.parametrize("strategy", list(STRATEGIES))
 def test_unchanged_rerender_is_all_hits_and_sends_no_jobs(strategy, nodes, tmp_path):
@@ -301,6 +353,30 @@ def test_edit_twice_in_a_row_chains_from_the_new_manifest(film):
                           workdir=tmp_path / "edit_again", log=quiet)
     assert twice["drafts"][2] == once["drafts"][2] and twice["drafts"][4] != once["drafts"][4]
     assert _miss_report(twice)["final"] <= {3, 4, 5}
+
+
+def test_edit_keeps_only_the_nodes_the_new_film_uses(film):
+    nodes, store, old, tmp_path = film
+    new = _edit(old, 2, nodes, tmp_path, store)
+    replaced = old["drafts"][2]
+    assert new["drafts"][2] != replaced
+    # The replaced draft's own anchors and final are dead weight now: the new film has its own.
+    assert old["shots"][2]["key"] not in new["nodes"]
+    stale = {k for k, n in old["nodes"].items()
+             if n["kind"] in ("final", "anchor_guide", "anchor_last") and replaced in n["parents"]}
+    assert stale and not stale & set(new["nodes"])
+    # Exactly what the film still needs: reachable from the new shots and drafts, nothing else.
+    keep, stack = set(), [s["key"] for s in new["shots"]] + new["drafts"]
+    while stack:
+        k = stack.pop()
+        if k in keep or k not in new["nodes"]:
+            continue
+        keep.add(k)
+        stack.extend(new["nodes"][k]["parents"])
+    assert set(new["nodes"]) == keep
+    # the edit report pays for the re-draft, which it used to leave out of stages
+    stages = new["edit"]["stages"]
+    assert set(stages) == {"draft", "final", "total"} and stages["total"] >= stages["final"] >= 0
 
 
 def test_edit_rejects_other_strategies_and_bad_shots(film):

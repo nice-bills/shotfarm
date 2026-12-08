@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -16,6 +17,7 @@ import pytest
 
 from shotfarm.budget import Budget, BudgetExceeded
 from shotfarm.quote import PriceError, fetch_prices, quote, recommend_gpus
+from shotfarm.scheduler import Job, run_pool
 
 
 class _TickerHandler(BaseHTTPRequestHandler):
@@ -122,6 +124,14 @@ def test_quote_draft_pass_is_serial(fixed_prices):
     # 240 s boot + 24 x 30 s serial animatic + three parallel batches.
     assert draft["wall_seconds"] == pytest.approx(240 + 720 + 360)
     assert draft["usd"] > q["strategies"]["parallel"]["usd"]
+
+
+def test_quote_bills_every_node_through_the_serial_draft(fixed_prices):
+    q = quote(24, gpus=8, draft_seconds_per_segment=30, prices=fixed_prices)
+    par, draft = q["strategies"]["parallel"], q["strategies"]["draft-parallel"]
+    # `farm up` boots all eight nodes at once, so the seven waiting for the animatic still bill.
+    assert draft["gpu_seconds"] == pytest.approx(par["gpu_seconds"] + 8 * 720)
+    assert draft["usd"] == pytest.approx((par["gpu_seconds"] + 8 * 720) / 3600 * 0.48, abs=1e-4)
 
 
 def test_quote_never_rents_more_nodes_than_shots(fixed_prices):
@@ -243,3 +253,45 @@ def test_budget_is_thread_safe():
     assert len(refused) == 70
     assert budget.spent_usd == pytest.approx(10.0)
     assert budget.remaining_usd == pytest.approx(0.0)
+
+
+# --------------------- budget as the scheduler's ledger --------------------
+def test_budget_charges_a_boot_once_and_jobs_without_it():
+    budget = Budget(10.0, usd_per_gpu_hour=0.48, cold_start_seconds=3600)
+    assert budget.charge_boot() == pytest.approx(0.48)          # one rented node, billed from boot
+    assert budget.charge_compute(3600) == pytest.approx(0.48)    # its job, without a second cold start
+    assert budget.spent_usd == pytest.approx(0.96)
+
+
+def test_budget_check_books_nothing():
+    budget = Budget(1.0, usd_per_gpu_hour=0.48)
+    assert budget.check(3600) == pytest.approx(0.48)   # planning only
+    assert budget.spent_usd == 0.0
+
+
+def test_budget_books_time_already_spent():
+    # A cap stops the next job; it cannot un-bill the one that just finished.
+    budget = Budget(0.01, usd_per_gpu_hour=3600.0)
+    budget.book(5)
+    assert budget.spent_usd == pytest.approx(5.0) and budget.exhausted
+    assert budget.remaining_usd == 0.0
+
+
+def test_run_pool_stops_dispatching_when_the_cap_is_reached():
+    budget = Budget(0.001, usd_per_gpu_hour=3600.0)  # $3.60/hour: any job over ~1 ms breaks it
+    ran = []
+
+    def work(ep):
+        ran.append(ep)
+        time.sleep(0.02)
+        return ep
+
+    jobs = [Job(f"j{i}", work) for i in range(10)]
+    res = run_pool(jobs, ["ep1", "ep2"], log=lambda *_: None, budget=budget)
+
+    assert len(ran) <= 2                       # no wave of jobs nobody can pay for
+    assert "budget cap" in res.stop_reason
+    assert res.results                          # the job that finished is still a result
+    assert set(res.results) | set(res.failed) == {j.key for j in jobs}
+    assert all("budget cap" in why for why in res.failed.values())   # the rest say why they never ran
+    assert budget.spent_usd > budget.max_usd and budget.exhausted

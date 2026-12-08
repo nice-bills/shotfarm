@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .budget import Budget, BudgetExceeded
+
 
 @dataclass
 class Job:
@@ -37,6 +39,7 @@ class RunResult:
     failed: dict[str, str] = field(default_factory=dict)
     timeline: list[Event] = field(default_factory=list)
     wall_seconds: float = 0.0
+    stop_reason: str = ""   # why the pool stopped taking jobs (budget cap, no nodes left)
 
     @property
     def busy_seconds(self) -> float:
@@ -49,7 +52,11 @@ def run_pool(
     max_attempts: int = 3,
     max_consecutive_failures: int = 2,
     log: Callable[[str], None] = print,
+    budget: Budget | None = None,
 ) -> RunResult:
+    """Run the jobs over the pool. With a budget, every finished job is charged and the pool
+    stops dispatching the moment a charge would pass the cap; the jobs left in the queue fail
+    with that reason instead of starting work nobody can pay for."""
     if not endpoints:
         raise ValueError("no endpoints")
     q: queue.Queue[Job] = queue.Queue()
@@ -60,12 +67,19 @@ def run_pool(
     remaining = [len(jobs)]
     t0 = time.time()
 
+    def stop(reason: str) -> None:
+        with lock:
+            out.stop_reason = out.stop_reason or reason
+
     def worker(ep: str):
         fails = 0
         while True:
             with lock:
-                if remaining[0] == 0:
+                if remaining[0] == 0 or out.stop_reason:
                     return
+            if budget is not None and budget.exhausted:
+                stop(f"budget cap ${budget.max_usd:.2f} reached")
+                return
             try:
                 job = q.get(timeout=0.2)
             except queue.Empty:
@@ -81,6 +95,13 @@ def run_pool(
                     remaining[0] -= 1
                 log(f"[ok]   {job.key} on {ep} in {ev.end - ev.start:.1f}s")
                 fails = 0
+                if budget is not None:
+                    try:
+                        budget.charge_compute(ev.end - ev.start)
+                    except BudgetExceeded as e:
+                        budget.book(ev.end - ev.start)  # the money is spent; the cap only stops new work
+                        log(f"[budget] {e}: no more jobs will be dispatched")
+                        stop(f"budget cap ${budget.max_usd:.2f} reached: {e}")
             except Exception as e:  # noqa: BLE001 - any node error is retryable
                 ev = Event(job.key, ep, start - t0, time.time() - t0, False, repr(e))
                 with lock:
@@ -103,9 +124,9 @@ def run_pool(
         t.start()
     for t in threads:
         t.join()
-    # If every endpoint dropped out, whatever is left in the queue failed.
+    # Whatever is still queued failed: no healthy endpoints, or no budget left.
     while not q.empty():
         j = q.get()
-        out.failed.setdefault(j.key, "no healthy endpoints left")
+        out.failed.setdefault(j.key, out.stop_reason or "no healthy endpoints left")
     out.wall_seconds = time.time() - t0
     return out

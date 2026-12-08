@@ -32,28 +32,73 @@ def extract_frame(clip: str | Path, dest: str | Path, which: str = "last") -> Pa
     return dest
 
 
-def extract_frame_at(clip: str | Path, t: float, dest: str | Path) -> Path:
+def frame_count(clip: str | Path, fps: int = 24) -> int:
+    """Frames the file really holds: the container's count, else duration x fps."""
+    out = _run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                "stream=nb_frames", "-of", "json", str(clip)])
+    try:
+        n = int(json.loads(out)["streams"][0]["nb_frames"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        n = 0
+    return n or max(round(duration(clip) * fps), 0)
+
+
+def has_audio(clip: str | Path) -> bool:
+    out = _run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                "stream=index", "-of", "json", str(clip)])
+    return bool(json.loads(out).get("streams"))
+
+
+def extract_frame_at(clip: str | Path, frame: int, dest: str | Path) -> Path:
+    """Frame ``frame`` (0-based) by index: a timestamp would land on the frame after it."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-i", str(clip), "-frames:v", "1", str(dest)])
+    _run(["ffmpeg", "-y", "-v", "error", "-i", str(clip), "-vf", f"select=eq(n\\,{int(frame)})",
+          "-frames:v", "1", str(dest)])
     return dest
 
 
-def cut(clip: str | Path, dest: str | Path, start: float, length: float | None = None) -> Path:
-    """Frame-accurate cut of video and audio."""
+def cut_frames(clip: str | Path, dest: str | Path, start_frame: int,
+               frames: int | None = None, fps: int = 24) -> Path:
+    """Cut whole frames out of video and audio.
+
+    By frame index, not by seconds: 22/24 s rounded to milliseconds is cut as 23
+    frames, so a 22-frame guide leaves every guided shot one frame short. Audio is
+    trimmed by sample instead, at the same 32 kHz the model generates, so sound
+    stays in sync.
+    """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    args = ["ffmpeg", "-y", "-v", "error", "-ss", f"{max(start, 0):.3f}", "-i", str(clip)]
-    if length:
-        args += ["-t", f"{length:.3f}"]
-    _run(args + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", "-b:a", "192k", str(dest)])
+    start_frame = max(int(start_frame), 0)
+    args = ["ffmpeg", "-y", "-v", "error", "-i", str(clip),
+            "-vf", f"select=gte(n\\,{start_frame}),setpts=N/FRAME_RATE/TB"]
+    if has_audio(clip):
+        af = f"aresample={SR},atrim=start_sample={round(start_frame / fps * SR)}"
+        if frames:
+            af += f":end_sample={round((start_frame + int(frames)) / fps * SR)}"
+        args += ["-af", af + ",asetpts=N/SR/TB", "-c:a", "aac", "-b:a", "192k"]
+    args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+    if frames:
+        args += ["-frames:v", str(int(frames))]
+    _run(args + [str(dest)])
     return dest
 
 
-def trim_head(clip: str | Path, seconds: float) -> Path:
+def cut(clip: str | Path, dest: str | Path, start: float, length: float | None = None,
+        fps: int = 24) -> Path:
+    """Cut by seconds, snapped to the nearest frame boundary (see cut_frames)."""
+    return cut_frames(clip, dest, round(max(start, 0.0) * fps),
+                      None if length is None else max(round(length * fps), 1), fps)
+
+
+def trim_frames(clip: str | Path, frames: int, fps: int = 24) -> Path:
+    """Drop the generated guide frames, in place."""
     clip = Path(clip)
-    tmp = cut(clip, clip.with_suffix(".trim.mp4"), seconds)
-    return tmp.replace(clip)
+    return cut_frames(clip, clip.with_suffix(".trim.mp4"), frames, None, fps).replace(clip)
+
+
+def trim_head(clip: str | Path, seconds: float, fps: int = 24) -> Path:
+    return trim_frames(clip, round(seconds * fps), fps)
 
 
 # ----------------------------------------------------------------------------

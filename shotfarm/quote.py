@@ -99,10 +99,10 @@ def quote(
 
     if draft_seconds_per_segment is not None:
         draft = n_segments * draft_seconds_per_segment
-        # Boot the final-pass nodes late: idle nodes are not billed, so only the
-        # one node that draws the animatic pays the draft.
+        # `farm up` boots every node at once, so all of them bill through the serial draft:
+        # the idle ones wait for work, they do not wait to be billed.
         strategies["draft-parallel"] = _cost_cell(
-            "draft-parallel", used, wall + draft, gpu_seconds + draft,
+            "draft-parallel", used, wall + draft, gpu_seconds + used * draft,
             usd_per_gpu_hour, pb["prices"],
         )
 
@@ -169,7 +169,7 @@ def recommend_gpus(
             draft = n_segments * draft_seconds_per_segment
             candidates.append(
                 _cost_cell(
-                    "draft-parallel", used, wall + draft, gpu_seconds + draft,
+                    "draft-parallel", used, wall + draft, gpu_seconds + used * draft,
                     usd_per_gpu_hour, pb["prices"],
                 )
             )
