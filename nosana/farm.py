@@ -12,6 +12,11 @@ stops the union of the ids recorded in ``nosana/.deployments.json`` and every
 deployment whose name starts with our prefix, and waits until the API says they
 are ``STOPPED``/``ARCHIVED``. It is safe to run twice.
 
+``up`` merges its endpoint list into ``farm.yaml`` and leaves every other key
+(``templates``, ``model``, ``usd_per_gpu_hour``, ...) exactly as it was. A run
+that fails, is interrupted or leaves a deployment pending stops what it
+created: ``up`` never leaves a GPU billing and hopes someone notices.
+
 ``--dry-run`` prints the exact HTTP method, URL and JSON body that would be
 sent, and makes no network calls at all.
 
@@ -20,9 +25,11 @@ API notes and sources: ``nosana/API_NOTES.md``. Stdlib only.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import random
+import re
 import string
 import sys
 import time
@@ -101,13 +108,22 @@ class Api:
             req.add_header("Content-Type", "application/json")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                raw = r.read().decode() or "null"
-                return json.loads(raw)
+                raw = r.read().decode()
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")[:400]
             raise ApiError(e.code, detail or e.reason) from None
-        except urllib.error.URLError as e:
-            raise ApiError(0, f"cannot reach {self.base}: {e.reason}") from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            # URLError, connection resets, read timeouts (TimeoutError is an
+            # OSError) and malformed HTTP are all "we cannot talk to Nosana",
+            # never "nothing happened": a create may still have landed, so
+            # callers must treat status 0 as ambiguous and look for it.
+            reason = getattr(e, "reason", None) or e
+            raise ApiError(0, f"cannot reach {self.base}: {reason}") from None
+        try:
+            return json.loads(raw or "null")
+        except json.JSONDecodeError:
+            # A proxy page or a truncated body is an API error, not a traceback.
+            raise ApiError(0, f"non-JSON response from {method} {path}: {raw[:200]!r}") from None
 
     def list_deployments(self) -> list[dict]:
         """All deployments, following cursors. Tolerates list or {deployments: []}."""
@@ -144,13 +160,14 @@ def _as_deployments(payload) -> tuple[list[dict], str | None]:
 # --------------------------------------------------------------------------- #
 def load_state(path: Path) -> dict:
     if not path.exists():
-        return {"name_prefix": DEFAULT_PREFIX, "deployments": []}
+        return {"name_prefix": DEFAULT_PREFIX, "prefixes": [], "deployments": []}
     try:
         state = json.loads(path.read_text())
     except json.JSONDecodeError:
         log(f"warning: {path} is not valid JSON, starting from an empty record")
-        return {"name_prefix": DEFAULT_PREFIX, "deployments": []}
+        return {"name_prefix": DEFAULT_PREFIX, "prefixes": [], "deployments": []}
     state.setdefault("name_prefix", DEFAULT_PREFIX)
+    state.setdefault("prefixes", [])
     state.setdefault("deployments", [])
     return state
 
@@ -168,6 +185,19 @@ def record(state: dict, path: Path, entry: dict) -> dict:
     state["deployments"].append(entry)
     save_state(path, state)
     return entry
+
+
+def known_prefixes(state: dict, extra: str | None = None) -> list[str]:
+    """Every name prefix this tool has used, newest first, without duplicates.
+
+    ``up --prefix foo`` records ``foo`` so a later ``down`` with no arguments
+    still scans for ``foo-*`` deployments that a crashed run never recorded.
+    """
+    out: list[str] = []
+    for p in (extra, state.get("name_prefix"), *(state.get("prefixes") or []), DEFAULT_PREFIX):
+        if p and p not in out:
+            out.append(p)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -211,6 +241,34 @@ def resolve_market(wanted: str, index: dict[str, dict]) -> dict:
             f"unknown market {wanted!r}. Known slugs: {', '.join(known)}"
         )
     return market
+
+
+def known_price(market: dict) -> float | None:
+    """The built-in USD/GPU-hour for a market, matched by address or slug."""
+    address = str(market.get("address") or "").lower()
+    for known_address, _name, usd, _kind in KNOWN_MARKETS.values():
+        if address and address == known_address.lower():
+            return usd
+    slug = str(market.get("slug") or "").lower()
+    if slug in KNOWN_MARKETS:
+        return KNOWN_MARKETS[slug][2]
+    return None
+
+
+def market_price(market: dict) -> tuple[float | None, str]:
+    """Price to estimate with, and where it came from.
+
+    The live market list is the first choice, the price table in this file the
+    fallback. The cost guard must not be skipped just because the API omitted a
+    price: an unpriced run has to be refused on purpose (``--no-cost-guard``).
+    """
+    live = market.get("usd_per_hour")
+    if isinstance(live, (int, float)) and float(live) > 0:
+        return float(live), "live market price"
+    known = known_price(market)
+    if known is not None:
+        return known, "built-in price table (the API listed no live price)"
+    return None, "no price available"
 
 
 def load_job_definition(api: Api | None, template: str, offline: bool) -> tuple[dict, str]:
@@ -314,7 +372,7 @@ def cmd_up(a) -> int:
         api = None
         index = fallback_markets()
     else:
-        api = Api(a.api_base, api_key())
+        api = Api(a.api_base, api_key(), timeout=a.api_timeout)
         try:
             index = fetch_markets(api)
         except ApiError as e:
@@ -322,19 +380,30 @@ def cmd_up(a) -> int:
             index = fallback_markets()
 
     market = resolve_market(a.market, index)
-    usd = estimate_usd(a.count, a.timeout_min, market.get("usd_per_hour"))
+    usd_per_hour, price_src = market_price(market)
+    usd = estimate_usd(a.count, a.timeout_min, usd_per_hour)
     log(f"run {run_id}: {a.count} x SIMPLE deployment(s), 1 replica, timeout {a.timeout_min} min")
     log(f"market {market['slug'] or market['address']} ({market['address']}), "
-        f"{market['type'] or '?'}, ${market.get('usd_per_hour', '?')}/GPU-hr")
-    if usd is not None:
-        log(f"worst-case cost if nothing is stopped early: ${usd:.2f}")
+        f"{market['type'] or '?'}, ${usd_per_hour if usd_per_hour is not None else '?'}/GPU-hr "
+        f"[{price_src}]")
 
     # The guard runs before anything is created, and before fetching the template:
-    # a refused run must cost nothing.
-    if usd is not None and a.max_usd is not None and usd > a.max_usd:
+    # a refused run must cost nothing. It fails closed: no price means no run
+    # unless --no-cost-guard says otherwise.
+    if a.no_cost_guard:
+        log("cost guard disabled (--no-cost-guard): you accept an uncapped, possibly unpriced run")
+    elif usd_per_hour is None:
+        log("refusing: no USD price for this market, so the cost cannot be checked. "
+            "Pass --no-cost-guard only if you accept an unpriced run.")
+        return 2
+    elif usd > a.max_usd:
+        log(f"worst-case cost if nothing is stopped early: ${usd:.2f}")
         log(f"refusing: estimate ${usd:.2f} exceeds --max-usd {a.max_usd:.2f} "
             "(raise it deliberately if this run really needs that much)")
         return 2
+    else:
+        log(f"worst-case cost if nothing is stopped early: ${usd:.2f} "
+            f"(cap ${a.max_usd:.2f})")
 
     job_definition, job_src = load_job_definition(api, a.template, offline)
     log(f"job definition: {job_src}")
@@ -348,17 +417,62 @@ def cmd_up(a) -> int:
             log(json.dumps(body, indent=2))
         return 0
 
-    entries = []
+    # From here on there may be GPUs billing. Record the prefix first (so a later
+    # `down` scans for it even if this process dies), then guarantee that every
+    # deployment this run does not deliberately keep is stopped, whatever
+    # happens: create errors, network timeouts, Ctrl-C, non-JSON replies, or a
+    # deadline that passes with deployments still pending.
+    state["name_prefix"] = prefix
+    if prefix not in state["prefixes"]:
+        state["prefixes"].append(prefix)
+    save_state(a.state, state)
+
+    entries: list[dict] = []
+    keep: set[str] = set()
+    code = 1
+    failure: BaseException | None = None
+    try:
+        code = _up_create_and_wait(a, api, state, run_id, prefix, market, bodies, entries, keep)
+    except BaseException as exc:  # KeyboardInterrupt included: the GPUs must go
+        failure = exc
+
+    # Anything ambiguous (a create we could not confirm) is found by name, so a
+    # reply lost in transit cannot leave an unrecorded GPU running.
+    if failure is not None or code != 0:
+        _adopt_unrecorded(api, a, state, f"{prefix}-{run_id}", entries)
+
+    leaked = [e for e in entries if e.get("id") and e["id"] not in keep]
+    stops_ok = True
+    if leaked:
+        log("")
+        log(f"stopping {len(leaked)} deployment(s) from this run that are not kept:")
+        stops_ok = _stop_all(api, leaked)
+        save_state(a.state, state)
+        if stops_ok:
+            log("every stop was accepted (run `down` to confirm the final state)")
+        else:
+            log("WARNING: at least one deployment could not be stopped.")
+            log("Run `python3 nosana/farm.py down` now; it retries and lists what is left.")
+
+    if failure is not None:
+        raise failure
+    if not stops_ok:
+        return 1
+    return code
+
+
+def _up_create_and_wait(a, api: Api, state: dict, run_id: str, prefix: str, market: dict,
+                        bodies: list[dict], entries: list[dict], keep: set[str]) -> int:
+    """Create the deployments and wait for healthy endpoints.
+
+    ``entries`` and ``keep`` are filled in place: ``cmd_up`` stops every entry
+    whose id is not in ``keep`` when this returns or raises.
+    """
     for body in bodies:
         try:
             dep = api.request("POST", "/deployments/create", body)
         except ApiError as e:
             log(f"error creating {body['name']}: {e}")
-            if entries:
-                log("stopping the deployments created so far; run `down` to confirm")
-                for e2 in entries:
-                    _stop(api, e2["id"])
-                save_state(a.state, state)
             return 1
         entry = {
             "id": dep.get("id") or "",
@@ -378,6 +492,7 @@ def cmd_up(a) -> int:
     print_ids([e["id"] for e in entries])
 
     if a.no_wait:
+        keep.update(e["id"] for e in entries)
         log("not waiting (--no-wait). Check with `status`; stop with `down` when the run ends.")
         return 0
 
@@ -390,8 +505,14 @@ def cmd_up(a) -> int:
             try:
                 dep = api.get(e["id"])
             except ApiError as err:
-                e["status"] = e["status"] + f" ({err.status})"
+                # Transient API trouble must not drop the deployment from
+                # tracking: it is still billing, so it stays pending (and is
+                # therefore stopped at the deadline) and the error is kept for
+                # the report. The status string is not touched.
+                e["last_error"] = f"{err.status}: {err.message}"[:200]
+                still.append(e)
                 continue
+            e.pop("last_error", None)
             e["status"] = dep.get("status") or e["status"]
             e["url"] = service_url(dep) or e["url"]
             if is_healthy(dep):
@@ -406,19 +527,63 @@ def cmd_up(a) -> int:
         time.sleep(a.poll_seconds)
 
     write_farm(a.farm, healthy, market, a.template, run_id)
+    keep.update(e["id"] for e in healthy)
     log("")
     log("status:")
-    print_table([{"id": e["id"], "status": e["status"], "url": e["url"], "name": e["name"]} for e in entries])
+    print_table([{"id": e["id"], "status": e["status"], "url": e["url"], "name": e["name"]}
+                 for e in entries])
     log(f"wrote {a.farm} with {len(healthy)} endpoint(s)")
 
     if pending:
         log(f"{len(pending)} deployment(s) did not come online within {a.wait_min:g} min.")
-        log("They are still running and will keep spending credits until their timeout.")
-        log(f"Stop them now with: python3 nosana/farm.py down --state {a.state}")
+        for e in pending:
+            if e.get("last_error"):
+                log(f"  {e['id']}: last API error: {e['last_error']}")
+        log("They are still billing, so they are being stopped now "
+            "(no need to run `down` for them).")
         print_ids([e["id"] for e in pending])
         return 2
     log("next: python3 -m shotfarm check --farm " + str(a.farm))
     return 0
+
+
+def _adopt_unrecorded(api: Api, a, state: dict, name_prefix: str, entries: list[dict]) -> int:
+    """Record deployments named ``name_prefix-*`` that no entry knows about.
+
+    A create whose reply was lost (timeout, connection reset, non-JSON page) can
+    still have started a deployment. Listing by name finds it so ``cmd_up`` can
+    stop it, instead of leaving it to its timeout.
+    """
+    try:
+        found = api.list_deployments()
+    except ApiError as e:
+        log(f"warning: could not list deployments to look for unrecorded ones ({e}); "
+            "run `python3 nosana/farm.py down`, it scans by name too")
+        return 0
+    known = {e.get("id") for e in entries}
+    added = 0
+    for dep in found:
+        did = dep.get("id")
+        if not did or did in known or dep.get("status") in TERMINAL:
+            continue
+        if not is_ours(dep, name_prefix):
+            continue
+        entry = {
+            "id": did,
+            "name": dep.get("name") or "",
+            "run_id": "",
+            "market": dep.get("market") or "",
+            "timeout_min": a.timeout_min,
+            "status": dep.get("status") or "?",
+            "url": service_url(dep),
+            "created_at": dep.get("created_at") or utcnow(),
+        }
+        record(state, a.state, entry)
+        entries.append(entry)
+        known.add(did)
+        added += 1
+        log(f"found unrecorded deployment {did}  {entry['name']}  status={entry['status']}")
+    return added
 
 
 def _stop(api: Api, deployment_id: str) -> bool:
@@ -434,27 +599,144 @@ def _stop(api: Api, deployment_id: str) -> bool:
         return False
 
 
+def _stop_all(api: Api, entries: list[dict], attempts: int = 3, delay: float = 1.0) -> bool:
+    """Stop every entry, retrying the ones the API refused. True if all accepted."""
+    ok = True
+    for e in entries:
+        did = e.get("id")
+        if not did:
+            continue
+        stopped = False
+        for attempt in range(1, attempts + 1):
+            stopped = _stop(api, did)
+            if stopped:
+                break
+            if attempt < attempts:
+                log(f"  {did}: retrying stop ({attempt}/{attempts - 1})")
+                time.sleep(delay)
+        if stopped:
+            e["status"] = "STOPPING"
+            log(f"  {did}: stop sent")
+        else:
+            ok = False
+            log(f"  {did}: STOP FAILED after {attempts} attempts")
+    return ok
+
+
 # --------------------------------------------------------------------------- #
 # farm.yaml
 # --------------------------------------------------------------------------- #
-def write_farm(path: Path, healthy: list[dict], market: dict, template: str, run_id: str) -> None:
-    lines = [
-        "# Generated by nosana/farm.py. Do not edit; do not commit (gitignored).",
-        f"# run: {run_id}",
-        f"# market: {market.get('slug') or market.get('address')} {market['address']}",
-        f"# template: {template}",
-        "# Stop the GPUs when the run ends: python3 nosana/farm.py down",
-        "endpoints:",
-    ]
-    for e in healthy:
-        lines.append(f"  - {json.dumps(e['url'])}")
-    lines.append("deployments:")
-    for e in healthy:
-        lines.append(f"  - id: {json.dumps(e['id'])}")
-        lines.append(f"    name: {json.dumps(e['name'])}")
-        lines.append(f"    url: {json.dumps(e['url'])}")
+#: Keys this tool owns. Everything else in farm.yaml (templates, model,
+#: usd_per_gpu_hour, cold_start_seconds, max_usd, comments) is the user's and is
+#: left byte-for-byte alone: `render` reads those keys, so wiping them after the
+#: cold start has already been paid for breaks the run.
+OWNED_KEYS = ("endpoints", "deployments")
+_TOP_KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):")
+
+
+def _split_trailing_loose(body: list[str]) -> tuple[list[str], list[str]]:
+    """Split off the blank/comment lines that introduce the *next* YAML key.
+
+    They belong to the next key's block, not to the one above them, so a comment
+    above a key we keep is not thrown away with a key we replace.
+    """
+    i = len(body)
+    while i > 0:
+        stripped = body[i - 1].strip()
+        if stripped == "" or stripped.startswith("#"):
+            i -= 1
+        else:
+            break
+    return body[:i], body[i:]
+
+
+def _split_farm_text(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Header lines, then (key, block-lines) for each top-level key, in order."""
+    preamble: list[str] = []
+    blocks: list[tuple[str, list[str]]] = []
+    key: str | None = None
+    body: list[str] = []
+    head: list[str] = []
+    for line in text.splitlines(keepends=True):
+        m = _TOP_KEY.match(line)
+        if m:
+            if key is None:
+                preamble, body = body, []
+            else:
+                content, loose = _split_trailing_loose(body)
+                blocks.append((key, content))
+                head = loose
+            key = m.group(1)
+            body = head + [line]
+            head = []
+        else:
+            body.append(line)
+    if key is None:
+        preamble = preamble + body
+    else:
+        blocks.append((key, body))
+    return preamble, blocks
+
+
+def _yaml_blocks(endpoints: list[str], deployments: list[dict],
+                 comment: list[str] | None = None) -> dict[str, list[str]]:
+    ep = list(comment or [])
+    if endpoints:
+        ep.append("endpoints:")
+        ep += [f"  - {json.dumps(url)}" for url in endpoints]
+    else:
+        ep.append("endpoints: []")
+    dep = ["deployments:"]
+    if deployments:
+        for d in deployments:
+            dep.append(f"  - id: {json.dumps(d['id'])}")
+            dep.append(f"    name: {json.dumps(d['name'])}")
+            dep.append(f"    url: {json.dumps(d['url'])}")
+    else:
+        dep = ["deployments: []"]
+    return {"endpoints": ep, "deployments": dep}
+
+
+def _merge_farm(path: Path, new_blocks: dict[str, list[str]]) -> None:
+    """Rewrite only ``new_blocks``' keys in farm.yaml; keep everything else.
+
+    Text-level, not yaml.safe_load/dump: a round trip would drop the comments
+    that explain the rest of the file.
+    """
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        text = ""
+    preamble, blocks = _split_farm_text(text)
+    out = list(preamble)
+    for key, body in blocks:
+        if key not in new_blocks:
+            out.extend(body)
+    for key in OWNED_KEYS:
+        block = new_blocks.get(key)
+        if not block:
+            continue
+        if out and out[-1].strip():
+            out.append("\n")
+        out.extend(line if line.endswith("\n") else line + "\n" for line in block)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n")
+    path.write_text("".join(out))
+
+
+
+def write_farm(path: Path, healthy: list[dict], market: dict, template: str, run_id: str) -> None:
+    comment = [
+        f"# nosana/farm.py: endpoints from run {run_id}\n",
+        f"# market: {market.get('slug') or market.get('address')} {market['address']}; "
+        f"template: {template}\n",
+        "# Every other key in this file is left as it was. "
+        "Stop the GPUs: python3 nosana/farm.py down\n",
+    ]
+    _merge_farm(path, _yaml_blocks(
+        [e["url"] for e in healthy],
+        [{"id": e["id"], "name": e["name"], "url": e["url"]} for e in healthy],
+        comment,
+    ))
 
 
 # --------------------------------------------------------------------------- #
@@ -472,7 +754,7 @@ def cmd_status(a) -> int:
         log(f"no deployments recorded in {a.state}")
         return 0
 
-    api = Api(a.api_base, api_key())
+    api = Api(a.api_base, api_key(), timeout=a.api_timeout)
     rows = []
     for d in tracked:
         try:
@@ -494,7 +776,7 @@ def cmd_status(a) -> int:
     try:
         untracked = [
             dep for dep in api.list_deployments()
-            if is_ours(dep, state.get("name_prefix") or DEFAULT_PREFIX)
+            if any(is_ours(dep, p) for p in known_prefixes(state))
             and dep.get("id") not in {d["id"] for d in tracked}
             and dep.get("status") not in TERMINAL
         ]
@@ -515,30 +797,31 @@ def cmd_status(a) -> int:
 # --------------------------------------------------------------------------- #
 def cmd_down(a) -> int:
     state = load_state(a.state)
-    prefix = a.prefix or state.get("name_prefix") or DEFAULT_PREFIX
-    tracked = {d["id"] for d in state["deployments"] if d.get("id")}
+    # Every prefix this tool has used, including one a crashed `up` recorded:
+    # `up --prefix foo` must be stoppable by a plain `down`.
+    prefixes = known_prefixes(state, a.prefix)
 
     if a.dry_run:
         log("dry run: no calls. Targets (recorded ids that are not already stopped):")
         todo = [d for d in state["deployments"] if d.get("status") not in TERMINAL]
         if not todo:
             log("  nothing recorded that looks stoppable; a real `down` would also scan")
-            log(f"  GET {a.api_base.rstrip('/')}/deployments for names starting with {prefix!r}")
+            log(f"  GET {a.api_base.rstrip('/')}/deployments for names starting with {prefixes!r}")
             return 0
         for d in todo:
             log(f"\nPOST {a.api_base.rstrip('/')}/deployments/{d['id']}/stop")
         return 0
 
-    api = Api(a.api_base, api_key())
+    api = Api(a.api_base, api_key(), timeout=a.api_timeout)
 
-    # 1. Everything the account lists under our prefix, plus everything recorded.
+    # 1. Everything the account lists under one of our prefixes, plus everything recorded.
     by_id: dict[str, dict] = {}
     for d in state["deployments"]:
         if d.get("id"):
             by_id[d["id"]] = {"id": d["id"], "name": d.get("name", ""), "status": d.get("status", "?")}
     try:
         for dep in api.list_deployments():
-            if is_ours(dep, prefix):
+            if any(is_ours(dep, p) for p in prefixes):
                 by_id[dep["id"]] = {
                     "id": dep["id"],
                     "name": dep.get("name", ""),
@@ -550,12 +833,12 @@ def cmd_down(a) -> int:
             return 1
 
     if not by_id:
-        log(f"nothing to stop: no deployments recorded and none named {prefix!r} found")
+        log(f"nothing to stop: no deployments recorded and none named {prefixes!r} found")
         _clear_farm(a.farm, dry=False)
         return 0
 
     # 2. Stop whatever is not already on its way down.
-    log(f"stopping {len(by_id)} deployment(s) matching {prefix!r}:")
+    log(f"stopping {len(by_id)} deployment(s) matching {prefixes!r}:")
     failures = []
     for did, rec in sorted(by_id.items()):
         if rec["status"] in TERMINAL or rec["status"] == "STOPPING":
@@ -612,14 +895,12 @@ def cmd_down(a) -> int:
 
 
 def _clear_farm(path: Path, dry: bool) -> None:
-    """Replace farm.yaml with an empty endpoint list so no tool points at dead GPUs."""
-    if dry:
+    """Empty the endpoint list so no tool points at dead GPUs, keeping the rest."""
+    if dry or not path.exists():
         return
-    if not path.exists():
-        return
-    path.write_text("# All Nosana deployments are stopped (nosana/farm.py down).\n"
-                    "# Run `python3 nosana/farm.py up ...` to create new ones.\n"
-                    "endpoints: []\n")
+    _merge_farm(path, _yaml_blocks([], [], [
+        "# nosana/farm.py down: every deployment is stopped; run `up` to create new ones.\n",
+    ]))
 
 
 # --------------------------------------------------------------------------- #
@@ -664,6 +945,9 @@ def build_parser() -> argparse.ArgumentParser:
         target.add_argument(
             "--farm", type=Path, **default(DEFAULT_FARM),
             help="farm.yaml to write/clear")
+        target.add_argument(
+            "--api-timeout", type=float, **default(45.0),
+            help="seconds to wait for one API reply (default 45)")
         target.add_argument("--dry-run", action="store_true", **sup,
                             help="print the requests that would be sent; make no calls")
 
@@ -689,7 +973,10 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--wait-min", type=float, default=DEFAULT_WAIT_MIN,
                     help=f"minutes to wait for all endpoints (default {DEFAULT_WAIT_MIN:g})")
     up.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD,
-                    help=f"refuse a run whose worst-case cost exceeds this (default {DEFAULT_MAX_USD:g}; 0 disables)")
+                    help=f"refuse a run whose worst-case cost exceeds this "
+                         f"(default {DEFAULT_MAX_USD:g}; 0 refuses any non-zero estimate)")
+    up.add_argument("--no-cost-guard", action="store_true",
+                    help="run even if the cost is unknown or above --max-usd (deliberate)")
     up.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_SECONDS,
                     help=f"status polling interval (default {DEFAULT_POLL_SECONDS:g})")
     up.set_defaults(func=cmd_up)
@@ -708,15 +995,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if getattr(args, "max_usd", None) == 0:
-        args.max_usd = None
     try:
         return args.func(args)
     except ApiError as e:
         log(f"error: {e}")
         return 1
     except KeyboardInterrupt:
-        log("\ninterrupted. Deployments may still be running: python3 nosana/farm.py down")
+        log("\ninterrupted. Any deployment this run created was stopped; "
+            "run `python3 nosana/farm.py down` to confirm nothing is still billing.")
         return 130
 
 
