@@ -13,7 +13,7 @@ MEXC price quote is phase 3. Nothing here talks to a real network; tests use moc
   every filled value except uploaded file names (prompt, seed, seconds, frames, width, height, fps, audio),
   `GUIDE_FRAMES`, and an optional `model` tag from farm config. File inputs appear only as parent keys.
 - Recipe for a derived node (frame extract, cut, trim) includes the operation and its numeric
-  parameters (e.g. `{"op": "cut", "start": 3.1, "dur": 0.9167}`, rounded to 4 dp), parents = source node keys.
+  parameters (frame indices, e.g. `{"op": "cut", "start_frame": 74, "frames": 22}`), parents = source node keys.
 - Kinds: `keyframe`, `draft`, `draft_pinned`, `frame`, `anchor_guide`, `anchor_last`, `final`, `seq`, `fl2v`.
 
 ## 2. Store (`shotfarm/store.py`)
