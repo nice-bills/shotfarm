@@ -19,6 +19,14 @@ python3 nosana/farm.py down            # stops everything it created, waits for 
   until the deployment reports a healthy endpoint before writing the URLs into
   `farm.yaml`. It prints the deployment ids (keep them: they are proof of work
   for the blog post) and the worst-case cost, and refuses a run above `--max-usd`.
+  The guard fails closed: with no live price it uses the built-in table, and it
+  refuses an unpriced market unless you pass `--no-cost-guard`.
+- `up` and `down` merge into `farm.yaml`: only `endpoints` (and the recorded
+  `deployments`) change, so `templates`, `model`, `usd_per_gpu_hour`,
+  `cold_start_seconds` and `max_usd` survive and `render` keeps working.
+- If `up` fails, is interrupted (Ctrl-C) or leaves a deployment pending at the
+  deadline, it stops what this run created and says whether every stop was
+  accepted. Failed stops are retried and reported, never hidden.
 - `down` stops the union of the ids in `nosana/.deployments.json` and any
   deployment named `shotfarm-...`, so a crashed `up` cannot leak a GPU. Running
   it twice is safe.

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -43,15 +44,32 @@ ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
 class FakeNosana:
-    """A small stand-in for https://api.nosana.com."""
+    """A small stand-in for https://api.nosana.com.
 
-    def __init__(self, ready_after: float = 0.03, stop_after: float = 0.03):
+    Optional failures, for the safety-rail tests: ``create_delay`` (reply later
+    than the client's timeout), ``create_response="html"`` (the deployment is
+    created, the reply is not JSON), ``get_error`` (every GET of one deployment
+    fails), ``never_ready`` (stays STARTING), ``price_missing`` (the market list
+    has no USD price) and ``stop_error`` (every stop is refused).
+    """
+
+    def __init__(self, ready_after: float = 0.03, stop_after: float = 0.03, *,
+                 create_delay: float = 0.0, create_response: str = "json",
+                 get_error: bool = False, never_ready: bool = False,
+                 price_missing: bool = False, stop_error: bool = False):
         self.ready_after = ready_after
         self.stop_after = stop_after
+        self.create_delay = create_delay
+        self.create_response = create_response
+        self.get_error = get_error
+        self.never_ready = never_ready
+        self.price_missing = price_missing
+        self.stop_error = stop_error
         self.deployments: dict[str, dict] = {}
         self.created: list[dict] = []
         self.calls: list[tuple[str, str]] = []
         self.stop_calls: list[str] = []
+        self.stop_attempts = 0
         self.lock = threading.Lock()
         self._n = 0
         fake = self
@@ -60,13 +78,27 @@ class FakeNosana:
             def log_message(self, *a):
                 pass
 
+            def _write(self, code, raw, content_type):
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the client timed out and closed the socket
+
             def _send(self, code, obj):
-                body = json.dumps(obj).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._write(code, json.dumps(obj).encode(), "application/json")
+
+            def _send_raw(self, code, raw, content_type="text/html"):
+                self._write(code, raw, content_type)
+
+            def _send_garbage(self):
+                try:
+                    self.wfile.write(b"this is not an HTTP response\r\n\r\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def _body(self):
                 n = int(self.headers.get("Content-Length") or 0)
@@ -90,6 +122,8 @@ class FakeNosana:
                 if path == "/deployments":
                     return self._send(200, fake.listing(self.path))
                 if path.startswith("/deployments/"):
+                    if fake.get_error:
+                        return self._send(500, {"error": "internal"})
                     dep = fake.get(path.rsplit("/", 1)[-1])
                     return self._send(200, dep) if dep else self._send(404, {"error": "not found"})
                 return self._send(404, {"error": "no such route"})
@@ -104,8 +138,18 @@ class FakeNosana:
                     err = fake.validate(body)
                     if err:
                         return self._send(400, {"error": err})
-                    return self._send(200, fake.create(body))
+                    dep = fake.create(body)
+                    if fake.create_delay:
+                        time.sleep(fake.create_delay)
+                    if fake.create_response == "html":
+                        return self._send_raw(200, b"<html>gateway timeout</html>")
+                    if fake.create_response == "garbage":
+                        return self._send_garbage()
+                    return self._send(200, dep)
                 if path.endswith("/stop") and path.startswith("/deployments/"):
+                    fake.stop_attempts += 1
+                    if fake.stop_error:
+                        return self._send(500, {"error": "cannot stop"})
                     dep = fake.get(path.split("/")[-2])
                     if not dep:
                         return self._send(404, {"error": "not found"})
@@ -118,9 +162,10 @@ class FakeNosana:
 
     # -- data -------------------------------------------------------------- #
     def markets(self):
+        usd = None if self.price_missing else 0.4545
         return [
             {"address": MARKET_5090, "slug": "nvidia-5090", "name": "NVIDIA 5090",
-             "type": "PREMIUM", "usd_reward_per_hour": 0.4545, "nodes": []},
+             "type": "PREMIUM", "usd_reward_per_hour": usd, "nodes": []},
             {"address": "Ekro9NTNqLbnMkN7x7y2rY9AeTkazcHj2PPaTxT1Cogz",
              "slug": "nvidia-pro6000", "name": "NVIDIA Pro 6000 SE",
              "type": "PREMIUM", "usd_reward_per_hour": 2.0391, "nodes": []},
@@ -185,7 +230,8 @@ class FakeNosana:
         if dep["status"] == "STOPPING" and time.monotonic() >= (dep["_stop_at"] or 0):
             dep["status"] = "STOPPED"
             dep["endpoints"][0]["online"] = False
-        elif dep["status"] == "STARTING" and time.monotonic() >= (dep["_ready_at"] or 0):
+        elif (dep["status"] == "STARTING" and not self.never_ready
+              and time.monotonic() >= (dep["_ready_at"] or 0)):
             dep["status"] = "RUNNING"
             dep["endpoints"][0]["url"] = f"https://{did}.node.test"
             dep["endpoints"][0]["online"] = True
@@ -220,13 +266,27 @@ class FakeNosana:
 
 
 @pytest.fixture
-def api():
-    srv = FakeNosana()
-    yield srv
-    srv.close()
+def fake():
+    """Factory for fake Nosana APIs; every server is closed at the end."""
+    servers: list[FakeNosana] = []
+
+    def make(**kw) -> FakeNosana:
+        srv = FakeNosana(**kw)
+        servers.append(srv)
+        return srv
+
+    yield make
+    for srv in servers:
+        srv.close()
 
 
-def run(args, api, tmp_path, key=KEY, timeout=90):
+@pytest.fixture
+def api(fake):
+    return fake()
+
+
+def command(args, api, tmp_path, key=KEY):
+    """The argv and environment for one farm.py run against the fake API."""
     env = dict(os.environ)
     env.pop("NOSANA_API_KEY", None)
     env.pop("NOSANA_API_BASE", None)
@@ -235,6 +295,11 @@ def run(args, api, tmp_path, key=KEY, timeout=90):
     cmd = [sys.executable, str(FARM), "--api-base", api.base,
            "--state", str(tmp_path / ".deployments.json"),
            "--farm", str(tmp_path / "farm.yaml")] + args
+    return cmd, env
+
+
+def run(args, api, tmp_path, key=KEY, timeout=90):
+    cmd, env = command(args, api, tmp_path, key=key)
     return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
 
 
@@ -242,6 +307,19 @@ def ids_in(stdout: str) -> list[str]:
     m = re.search(r"deployment ids: (.+)", stdout)
     assert m, f"no deployment ids printed:\n{stdout}"
     return m.group(1).split()
+
+
+def wait_for(predicate, timeout=10.0, interval=0.02) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+def all_stopped(api, ids) -> bool:
+    return all(api.get(i) and api.get(i)["status"] in ("STOPPED", "ARCHIVED") for i in ids)
 
 
 # --------------------------------------------------------------------------- #
@@ -400,3 +478,222 @@ def test_unknown_market_is_rejected(api, tmp_path):
     assert r.returncode != 0
     assert "unknown market" in (r.stdout + r.stderr)
     assert api.created == []
+
+
+# --------------------------------------------------------------------------- #
+# farm.yaml is merged, never overwritten (C1)
+# --------------------------------------------------------------------------- #
+FARM_CONFIG = """# My farm config: every key here must survive up and down.
+usd_per_gpu_hour: 0.48
+cold_start_seconds: 240
+model: minimax-h3
+max_usd: 12.5
+endpoints:
+  - https://old.node.test
+
+# Workflows. Do not lose this comment either.
+templates:
+  final: workflows/h3_addguide_final.json
+"""
+KEPT = ("usd_per_gpu_hour", "cold_start_seconds", "model", "max_usd", "templates")
+
+
+def test_up_then_down_keeps_every_other_farm_key(fake, tmp_path):
+    srv = fake()
+    farm_path = tmp_path / "farm.yaml"
+    farm_path.write_text(FARM_CONFIG)
+
+    r = run(["up", "--count", "2", "--wait-min", "1", "--poll-seconds", "0.05"], srv, tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    cfg = yaml.safe_load(farm_path.read_text())
+    assert cfg["usd_per_gpu_hour"] == 0.48
+    assert cfg["cold_start_seconds"] == 240
+    assert cfg["model"] == "minimax-h3"
+    assert cfg["max_usd"] == 12.5
+    assert cfg["templates"] == {"final": "workflows/h3_addguide_final.json"}
+    assert len(cfg["endpoints"]) == 2
+    assert "https://old.node.test" not in cfg["endpoints"]
+    text = farm_path.read_text()
+    assert "# My farm config" in text
+    assert "Do not lose this comment either." in text
+
+    d = run(["down", "--wait-seconds", "10", "--poll-seconds", "0.05"], srv, tmp_path)
+    assert d.returncode == 0, d.stdout + d.stderr
+    cfg2 = yaml.safe_load(farm_path.read_text())
+    assert cfg2["endpoints"] == []
+    for key in KEPT:
+        assert cfg2[key] == cfg[key], key
+    assert "# My farm config" in farm_path.read_text()
+
+
+# --------------------------------------------------------------------------- #
+# GPUs are stopped on every failure path (C2, C3)
+# --------------------------------------------------------------------------- #
+def test_up_api_error_while_polling_keeps_tracking_and_stops(fake, tmp_path):
+    """A failing health poll must not drop a billing deployment from tracking."""
+    srv = fake(get_error=True, never_ready=True)
+    r = run(["up", "--count", "2", "--wait-min", "0.02", "--poll-seconds", "0.05"], srv, tmp_path)
+
+    assert r.returncode == 2, r.stdout + r.stderr
+    ids = ids_in(r.stdout)
+    assert len(ids) == 2
+    assert "did not come online" in r.stdout
+    assert "last API error" in r.stdout
+    assert "(0)" not in r.stdout, "an API error must not be appended to the status"
+
+    state = json.loads((tmp_path / ".deployments.json").read_text())
+    assert sorted(d["id"] for d in state["deployments"]) == sorted(ids)
+    assert all(" (" not in d["status"] for d in state["deployments"]), \
+        f"an API error was written into a recorded status: {state['deployments']}"
+    assert wait_for(lambda: all_stopped(srv, ids)), [srv.get(i) for i in ids]
+    assert sorted(srv.stop_calls) == sorted(ids)
+
+
+def test_up_create_timeout_stops_the_deployment_it_may_have_created(fake, tmp_path):
+    """The reply times out, but the deployment exists: it must not keep billing."""
+    srv = fake(create_delay=0.6)
+    r = run(["up", "--count", "1", "--wait-min", "0.05", "--api-timeout", "0.2",
+             "--poll-seconds", "0.02"], srv, tmp_path)
+
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "error creating" in r.stdout
+    assert "found unrecorded deployment" in r.stdout
+    created = list(srv.deployments)
+    assert created, "the fake should have created it before the reply timed out"
+    assert wait_for(lambda: all_stopped(srv, created)), [srv.get(i) for i in created]
+    assert sorted(srv.stop_calls) == sorted(created)
+
+
+def test_up_non_json_create_response_stops_the_deployment(fake, tmp_path):
+    """A proxy page instead of JSON is an API error, and the GPU still stops."""
+    srv = fake(create_response="html")
+    r = run(["up", "--count", "1", "--wait-min", "0.05", "--poll-seconds", "0.02"], srv, tmp_path)
+
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "non-JSON response" in r.stdout
+    created = list(srv.deployments)
+    assert created
+    assert wait_for(lambda: all_stopped(srv, created)), [srv.get(i) for i in created]
+    assert sorted(srv.stop_calls) == sorted(created)
+
+
+def test_up_ctrl_c_stops_every_deployment(fake, tmp_path):
+    """SIGINT during the health wait must stop what this run created."""
+    srv = fake(never_ready=True)
+    cmd, env = command(["up", "--count", "2", "--wait-min", "5", "--poll-seconds", "5"],
+                       srv, tmp_path)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, env=env)
+    out = ""
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            out += line
+            if "deployment ids:" in line:
+                break
+        assert "deployment ids:" in out, out
+        proc.send_signal(signal.SIGINT)
+        rest, _ = proc.communicate(timeout=60)
+        out += rest or ""
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    assert proc.returncode == 130, out
+    ids = ids_in(out)
+    assert len(ids) == 2
+    assert len(srv.created) == 2
+    assert wait_for(lambda: all_stopped(srv, ids)), [srv.get(i) for i in ids]
+    assert sorted(srv.stop_calls) == sorted(ids)
+
+
+# --------------------------------------------------------------------------- #
+# the cost guard fails closed (C4)
+# --------------------------------------------------------------------------- #
+def test_cost_guard_falls_back_to_the_builtin_price(fake, tmp_path):
+    srv = fake(price_missing=True)
+    r = run(["up", "--count", "8", "--timeout-min", "60", "--max-usd", "1"], srv, tmp_path)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "built-in price table" in r.stdout
+    assert "exceeds --max-usd" in r.stdout
+    assert srv.created == []
+
+
+def test_max_usd_zero_no_longer_disables_the_guard(fake, tmp_path):
+    srv = fake()
+    r = run(["up", "--count", "1", "--timeout-min", "60", "--max-usd", "0"], srv, tmp_path)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "exceeds --max-usd 0.00" in r.stdout
+    assert srv.created == []
+
+
+def test_no_cost_guard_is_an_explicit_opt_out(fake, tmp_path):
+    srv = fake(price_missing=True)
+    r = run(["up", "--count", "1", "--wait-min", "1", "--poll-seconds", "0.05",
+             "--max-usd", "0.01", "--no-cost-guard"], srv, tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "cost guard disabled" in r.stdout
+    assert len(srv.created) == 1
+
+
+# --------------------------------------------------------------------------- #
+# a custom --prefix is recorded so `down` finds it (C5)
+# --------------------------------------------------------------------------- #
+def test_custom_prefix_is_recorded_and_down_finds_unrecorded_ones(fake, tmp_path):
+    srv = fake()
+    r = run(["up", "--prefix", "foo", "--count", "1", "--wait-min", "1",
+             "--poll-seconds", "0.05"], srv, tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    ids = ids_in(r.stdout)
+    assert srv.created[0]["name"].startswith("foo-")
+    state = json.loads((tmp_path / ".deployments.json").read_text())
+    assert "foo" in state["prefixes"]
+
+    leaked = srv.make("foo-20261207t1200-crash-9")
+    d = run(["down", "--wait-seconds", "10", "--poll-seconds", "0.05"], srv, tmp_path)
+    assert d.returncode == 0, d.stdout + d.stderr
+    assert sorted(srv.stop_calls) == sorted(ids + [leaked])
+
+
+def test_failed_stop_is_retried_and_reported(fake, tmp_path):
+    """A refused stop is retried, then reported as a failure, never hidden."""
+    srv = fake(create_response="html", stop_error=True)
+    r = run(["up", "--count", "1", "--wait-min", "0.05", "--poll-seconds", "0.02"],
+            srv, tmp_path)
+
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "STOP FAILED after 3 attempts" in r.stdout
+    assert "at least one deployment could not be stopped" in r.stdout
+    assert srv.stop_attempts == 3, f"stop was attempted {srv.stop_attempts} times"
+
+
+def test_up_malformed_http_response_stops_the_deployment(fake, tmp_path):
+    """Bytes that are not HTTP at all are an API error too, not a traceback."""
+    srv = fake(create_response="garbage")
+    r = run(["up", "--count", "1", "--wait-min", "0.05", "--poll-seconds", "0.02"],
+            srv, tmp_path)
+
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "cannot reach" in r.stdout
+    assert "Traceback" not in r.stdout + r.stderr
+    created = list(srv.deployments)
+    assert created
+    assert wait_for(lambda: all_stopped(srv, created)), [srv.get(i) for i in created]
+    assert sorted(srv.stop_calls) == sorted(created)
+
+
+def test_a_market_with_no_price_anywhere_is_refused(fake, tmp_path):
+    """No live price and no built-in one: refuse instead of running blind."""
+    srv = fake()
+    srv.markets = lambda: [{
+        "address": "UnknownMarketAddress111111111111111111111111",
+        "slug": "mystery-gpu", "name": "Mystery GPU", "type": "PREMIUM",
+        "usd_reward_per_hour": None, "nodes": [],
+    }]
+    r = run(["up", "--count", "1", "--market", "mystery-gpu"], srv, tmp_path)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "no USD price" in r.stdout
+    assert srv.created == []
