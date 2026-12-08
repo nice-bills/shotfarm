@@ -7,3 +7,4 @@ arweave/node_modules/
 arweave/.db/
 docs/CLAIM.md
 docs/RESEARCH.md
+.venv/
