@@ -6,17 +6,20 @@
 // script, never put in argv and never printed.
 //
 //   node upload.mjs <file> --gateway <url> [--wallet-env NAME]   tags JSON on stdin
+//   node upload.mjs --address [--wallet-env NAME]               prints the wallet's address
 //   node upload.mjs --genkey                                    prints a throwaway JWK
 //   node upload.mjs --mint <address> <winston> --gateway <url>  local gateway only
 //   node upload.mjs --mine [n] --gateway <url>                  local gateway only
 //
 // stdout is always one line of JSON. Errors go to stderr with exit code 1.
+// Uploads refuse any non-localhost gateway unless SHOTFARM_ARWEAVE_ALLOW_MAINNET=1.
 import fs from "node:fs";
 import process from "node:process";
 import Arweave from "arweave";
 
 const USAGE = `usage:
   node upload.mjs <file> --gateway <url> [--wallet-env NAME]   (tags JSON on stdin)
+  node upload.mjs --address [--wallet-env NAME]
   node upload.mjs --genkey
   node upload.mjs --mint <address> <winston> --gateway <url>   (local gateway only)
   node upload.mjs --mine [blocks] --gateway <url>              (local gateway only)`;
@@ -42,6 +45,7 @@ function parseArgs(argv) {
         i++;
       }
     } else if (arg === "--genkey") opts.genkey = true;
+    else if (arg === "--address") opts.address = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg.startsWith("--")) fail(`unknown option ${arg}\n${USAGE}`);
     else opts.positional.push(arg);
@@ -82,6 +86,36 @@ function assertLocal(gateway, what) {
   }
 }
 
+// Uploads cost AR and can never be deleted, so they are local-only by default.
+function assertUploadAllowed(gateway) {
+  const allowed = String(process.env.SHOTFARM_ARWEAVE_ALLOW_MAINNET || "").trim().toLowerCase();
+  if (["1", "true", "yes"].includes(allowed)) return;
+  assertLocal(gateway, "upload");
+}
+
+function readWallet(walletEnv) {
+  const rawKey = process.env[walletEnv];
+  if (!rawKey) fail(`wallet JWK is not set in environment variable ${walletEnv}`);
+  let jwk;
+  try {
+    jwk = JSON.parse(rawKey);
+  } catch {
+    fail(`environment variable ${walletEnv} does not contain valid JWK JSON`);
+  }
+  if (!jwk || typeof jwk !== "object" || !jwk.kty || !jwk.n) {
+    fail(`environment variable ${walletEnv} does not look like an RSA JWK`);
+  }
+  return jwk;
+}
+
+async function address(opts) {
+  const walletEnv = opts.walletEnv || "SHOTFARM_ARWEAVE_JWK";
+  const jwk = readWallet(walletEnv);
+  const arweave = Arweave.init({});
+  const addr = await arweave.wallets.jwkToAddress(jwk);
+  process.stdout.write(JSON.stringify({ address: addr }) + "\n");
+}
+
 async function genkey() {
   // Throwaway key for tests/ArLocal. It has no value and never leaves this process.
   const arweave = Arweave.init({});
@@ -112,18 +146,10 @@ async function mine(gateway, blocks) {
 async function upload(opts) {
   const file = opts.positional[0];
   if (!file) fail(`missing file path\n${USAGE}`);
+  if (!opts.gateway) fail(`--gateway is required\n${USAGE}`);
+  assertUploadAllowed(opts.gateway);
   const walletEnv = opts.walletEnv || "SHOTFARM_ARWEAVE_JWK";
-  const rawKey = process.env[walletEnv];
-  if (!rawKey) fail(`wallet JWK is not set in environment variable ${walletEnv}`);
-  let jwk;
-  try {
-    jwk = JSON.parse(rawKey);
-  } catch {
-    fail(`environment variable ${walletEnv} does not contain valid JWK JSON`);
-  }
-  if (!jwk || typeof jwk !== "object" || !jwk.kty || !jwk.n) {
-    fail(`environment variable ${walletEnv} does not look like an RSA JWK`);
-  }
+  const jwk = readWallet(walletEnv);
 
   let payload = {};
   const stdin = readStdin();
@@ -162,6 +188,7 @@ async function main() {
     return;
   }
   if (opts.genkey) return genkey();
+  if (opts.address) return address(opts);
   if (opts.mint) return mint(opts.gateway, opts.mint);
   if (opts.mine !== undefined && opts.positional.length === 0) return mine(opts.gateway, opts.mine);
   return upload(opts);
