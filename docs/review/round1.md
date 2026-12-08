@@ -1,0 +1,33 @@
+# Review round 1 (Opus, Dec 8 2026) — findings to fix
+
+Line numbers refer to commit 429f1b7.
+
+## A. Core (media / strategies / cache / manifest / cli / scheduler / quote / budget)
+A1. Guide clips are 23 frames, not 22. `media.py:46-48` formats times with `%.3f`, so 22/24 s becomes 0.917 s, which ffmpeg cuts as 23 frames (verified with ffprobe). `trim_head` (`strategies.py:129`) also removes 23 frames (144 in, 121 out), so guided shots keep base−6 frames while `_final_pass` (`strategies.py:247`) assumes base−5. Fix: cut and trim by frame index (`-frames:v 22` or a `select` filter, with the audio matched), and use frame indices in the cache recipes instead of rounded seconds.
+A2. Timing now comes from nominal frame counts (`strategies.py:208-220`). If real drafts are a different length, the end pin is clamped but the next guide starts at the nominal time, leaving a jump at that join. Fix: measure real draft durations, or at least warn when they differ from nominal by more than one frame.
+A3. `edit()` copies dead nodes into the new manifest (`manifest.py:94` `base_nodes`): the replaced draft, anchors and finals. Fix: keep only nodes reachable from the new film's shots and drafts. Also `stages` (line 92) leaves out the re-draft time, so the edit report understates cost.
+A4. CLI only builds `LocalStore` (`cli.py:55`, `cli.py:70`), for both `render` and `edit`. Add `--store arweave:<gateway>` (wallet from env var `SHOTFARM_ARWEAVE_JWK`, owner address required) alongside `--store <dir>`.
+A5. `cache.py:25` calls `store.put` synchronously in the scheduler worker thread. An upload (up to 900 s) keeps a paid GPU idle, and an exception from `put` after a good render makes the scheduler (`scheduler.py:84-99`) re-render on another paid node and maybe drop a healthy node. Fix: `Cache.node` never raises because of `put`. Keep the local file, queue the upload on a background uploader thread, log failures, and provide `cache.flush()` before writing the manifest. A failed upload means the manifest ref is missing, which must be reported, not crash.
+A6. `quote` isn't imported anywhere. Add a `python -m shotfarm quote <storyboard> --gpus N [--deadline S --max-usd X]` subcommand, and record the quote (prices and timestamp) in the render report.
+A7. `Budget` isn't imported anywhere. Create it from farm.yaml `max_usd`, check the quote before the run (refuse if over), charge per finished job in the scheduler, and stop dispatching new jobs on `BudgetExceeded` (the remaining jobs count as failed with a clear reason).
+A8. `quote.py:102-106` prices draft-parallel as if the final-pass GPUs boot after the draft finishes. `nosana/farm.py up` boots all GPUs at once, so the quote undercounts by (GPUs − 1) × draft time. Fix: bill all GPUs from boot.
+A9. Test gaps: add a test that runs a cache backed by a fake slow or failing store through `Renderer`/`Cache` (a failing `put` must not re-render), plus frame-exact guide and trim tests (assert 22 frames via ffprobe).
+
+## B. Arweave (`shotfarm/arweave_store.py`, `arweave/upload.mjs`, `tests/test_arweave_store.py`)
+B1. Network and gateway errors escape `get`/`ref`: line 233 catches only HTTP errors, and line 140 raises "every candidate failed". These must count as a cache miss (return None) and be logged.
+B2. Recipe and parents never reach Arweave: `_tags_for` (line 347) drops non-string meta. Encode `Recipe` and `Parents` as compact JSON tags when they fit inside Arweave's tag size limits, else store a `Recipe-Hash` tag and say so. Only film.json is recoverable from chain today.
+B3. Anyone can poison the cache (lines 65-70): the GraphQL lookup has no owner filter and the newest transaction wins, while keys are public in film.json. Fix: require `owners: [<our address>]` in the query (the constructor takes `owner` or derives it from the wallet). Replace `test_newest_transaction_wins` with a test that another wallet's upload under the same key is ignored.
+B4. No mainnet guard (`upload.mjs:112`, `arweave_store.py:142`). Refuse any non-localhost gateway unless env `SHOTFARM_ARWEAVE_ALLOW_MAINNET=1` is set, and add a per-store upload byte cap (`max_upload_bytes`, default 200 MB) that raises a clear error when exceeded.
+B5. `_write_index` (line 292) uses a fixed temp file name in a shared cache dir. Concurrent processes can make `os.replace` fail after a successful upload. Use unique temp names (uuid) and a per-key lock in `put`.
+B6. Round-trip tests never download (`test_arweave_store.py:203-229`), because `put` fills the local cache first. Read back through a second store with an empty cache dir, including the 1 MB file, to exercise the chunked download.
+B7. `test_tags_are_written` passes a flat string prompt that the real caller never sends. Use the real `Cache` meta shape (dict recipe, list parents).
+B8. The ArLocal fixture sets the wallet env var with no cleanup (line 171). Use monkeypatch or restore it.
+B9. Add an integration test: `ArweaveStore` through `Cache`, rendering against a mock node.
+
+## C. Nosana (`nosana/farm.py`, `tests/test_nosana_tool.py`)
+C1. `write_farm` (440-457) and `_clear_farm` (620) overwrite farm.yaml, dropping `templates`, `model`, `usd_per_gpu_hour`, `cold_start_seconds` (and `max_usd`). `render` then fails after the cold start has been paid. Merge into the existing file and only replace `endpoints`.
+C2. Health poll (392-394): on an API error the deployment is never re-added to `pending`, so it's tracked nowhere while billing and `up` exits 0. Re-add it.
+C3. Only an API error on create stops GPUs (353-362, 414-419, 718), and it ignores whether each stop worked. Network timeouts, non-JSON success responses (`json.loads` at line 105), Ctrl-C, and deployments still pending at the deadline all leave GPUs billing until their timeout. Fix: wrap `cmd_up` in try/finally that stops every deployment of this run unless it finished cleanly (pending-at-deadline counts as unclean for those deployments). Catch network and JSON errors in `request`, check each stop's result, and retry it.
+C4. The cost guard fails open (334): it's skipped if the market has no live price, and `--max-usd 0` disables it. Fall back to the built-in price table or refuse, and add a separate explicit `--no-cost-guard` flag.
+C5. `up --prefix foo` never saves the prefix to the state file, so `down` scans `shotfarm-` and misses unrecorded `foo-*` deployments. Save the prefixes used.
+C6. `test_down_after_crash_mid_up` never crashes `up`. Add tests for a create timeout, Ctrl-C (KeyboardInterrupt) during polling, an API error during polling, and a non-JSON response. Each must end with every created deployment stopped or tracked.
