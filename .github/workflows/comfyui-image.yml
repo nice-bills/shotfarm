@@ -1,14 +1,21 @@
 name: comfyui-image
+# Builds the ShotFarm ComfyUI image (ComfyUI 0.47.0 on top of nosana/comfyui:2.0.11).
+#
+# Only main and manual dispatch: a push on any branch used to rebuild and
+# overwrite the tag a run was already using, which silently changes the image
+# under a published deployment. Deploy by digest (`--image repo@sha256:...`),
+# never by tag: a digest cannot be rebuilt or reassigned.
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: ["docker/**", ".github/workflows/comfyui-image.yml"]
 permissions:
   contents: read
   packages: write
 env:
   IMAGE: ghcr.io/nice-bills/shotfarm-comfyui
-  TAG: 0.47.0-2
+  BASE_TAG: 0.47.0
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,6 +26,19 @@ jobs:
           docker system prune -af
           df -h /
       - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Tag this build from the run number
+        # Every run gets its own tag, so no build can overwrite a tag that a
+        # deployment (or the docs) already points at.
+        run: echo "TAG=${BASE_TAG}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+      - name: Refuse to overwrite an existing tag
+        run: |
+          if docker manifest inspect "$IMAGE:$TAG" > /dev/null 2>&1; then
+            echo "::error::$IMAGE:$TAG already exists: refusing to overwrite a published image"
+            exit 1
+          fi
+          echo "$IMAGE:$TAG is new"
       - name: Build
         run: docker build -t "$IMAGE:$TAG" docker
       - name: Smoke test (CPU start, every node loads, AddGuide registered)
@@ -30,8 +50,18 @@ jobs:
             if grep -qiE "IMPORT FAILED|did not import|Cannot import" /tmp/log; then exit 1; fi
             python -c "import sys, comfy.options; comfy.options.enable_args_parsing(); sys.argv = [\"main.py\", \"--cpu\"]; import comfy_extras.nodes_minimax_h3 as m; assert hasattr(m, \"MiniMaxH3AddGuide\"); print(\"MiniMaxH3AddGuide OK\")"
           '
-      - name: Push
+      - name: Push and print the digest to deploy by
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker push "$IMAGE:$TAG"
-          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$TAG"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$TAG")"
+          echo "pushed $digest"
+          {
+            echo "### $IMAGE:$TAG"
+            echo '```'
+            echo "$digest"
+            echo '```'
+            echo "Deploy by digest, never by tag:"
+            echo '```'
+            echo "python3 nosana/farm.py up --count 1 --timeout-min 60 --image $digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -244,4 +244,33 @@ choice: FL2VA weights only, which is what first/last-frame pinning needs).
 - We call the REST deployments API, not `@nosana/kit`, so the kit 2.27.0 upgrade needs no change here.
 - A 10% network fee is added on top of the job price. The fee for the full timeout is escrowed up front; only time used is charged. `farm.py` cost guard, `quote` and the `max_usd` cap all include it.
 - A job's timeout can't exceed the market limit (12 h now). `farm.py up` refuses `--timeout-min` above 720.
-- Credit-paid jobs need a timeout of at least 3000 s (50 min). A 30 min job got no node; the deployment sat RUNNING with `online: false` and logged `JOB_LIST_ERROR` events every few minutes (`GET /deployments/{id}/events`), and no job ran, so nothing was billed. `farm.py up` now refuses timeouts under 50 min and gives up after two `*_ERROR` events instead of waiting out `--wait-min`.
+- Credit-paid jobs need a timeout of at least 3000 s (50 min). A 30 min job got no node; the deployment sat RUNNING with `online: false` and logged `JOB_LIST_ERROR` events every few minutes (`GET /deployments/{id}/events`), and no job ran, so nothing was billed. `farm.py up` now refuses timeouts under 50 min and gives up when the **same** `*_ERROR` message repeats (two different messages are not a reason to abandon a run), instead of waiting out `--wait-min`.
+
+## Events reply, as actually returned (9 Dec 2026)
+
+`GET /deployments/{id}/events` returned this for the 30 min deployment
+(kept verbatim in `tests/fixtures/nosana_events.json`, one entry per retry):
+
+```json
+{
+ "events": [
+  {"category": "Deployment", "deploymentId": "AQ4J...", "type": "JOB_LIST_ERROR",
+   "message": "Error Failed to list job batch: Credit-paid jobs must have a timeout of at least 3000 seconds; 1800 was requested.",
+   "created_at": "2026-12-09T20:48:00.743Z", "tx": ""}
+ ],
+ "pagination": {"cursor_next": null, "cursor_prev": null, "total_items": 7}
+}
+```
+
+So: an object with `events` (newest first) and `pagination`; the message lives in
+`message`, the kind in `type` (suffix `_ERROR`). `farm.py.Api.errors` reads that
+shape and the tests use the fixture, not a hand-written approximation.
+
+## Partial failure and `--keep-partial`
+
+When `up` creates several deployments and only some come online (or one logs a
+repeated error), the default is now to stop **every** deployment the run created:
+a half-finished farm is not worth the credits, and a lost run is cheaper than a
+GPU nobody watches. `--keep-partial` keeps the healthy ones and prints
+`N healthy deployment(s) are still billing; run 'down' when done` (with `down`
+in backticks on screen).
