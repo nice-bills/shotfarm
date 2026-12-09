@@ -5,15 +5,17 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from shotfarm import media
-from shotfarm.comfy import ComfyClient, ComfyError
+from shotfarm.comfy import ComfyClient, ComfyError, ComfyFatal
+from shotfarm.quote import NOSANA_NETWORK_FEE
 from shotfarm.scheduler import Job, run_pool
 from shotfarm.storyboard import frames_for, load
-from shotfarm.strategies import STRATEGIES, Renderer, Templates, finish
+from shotfarm.strategies import GUIDE_FRAMES, STRATEGIES, Renderer, Templates, check_guide_clip, finish
 from shotfarm.workflow import fill, placeholders
 from tests.mock_node import MockNode
 
@@ -138,6 +140,120 @@ def test_strategies_end_to_end(strategy, nodes, tmp_path):
     assert abs(rep["film_seconds"] - 30) < 0.5
     assert len(rep["seams"]) == len(sb.segments) - 1
     assert json.loads((tmp_path / f"{strategy}.report.json").read_text())["strategy"] == strategy
+
+
+def test_finish_prices_in_the_nosana_network_fee(tmp_path):
+    """Every report is a budget, so it must be the bill: the 10% network fee included."""
+    work = tmp_path / "w"
+    work.mkdir()
+    clip = work / "one.mp4"
+    # One short clip is enough: finish() only needs a file to stitch and report on.
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x36:r=24:d=1",
+                    "-f", "lavfi", "-i", "sine=f=440:d=1", "-shortest", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(clip)], check=True)
+    res = {"clips": [clip], "stages": {"total": 1000.0}, "gpus": 2}
+    rep = finish(res, work, "fee", usd_per_gpu_hour=1.0, crossfade=0.0, cold_start_seconds=0)
+    assert NOSANA_NETWORK_FEE > 0
+    raw = 1000.0 / 3600 * 2 * 1.0
+    assert rep["est_cost_usd"] == pytest.approx(raw * (1 + NOSANA_NETWORK_FEE), rel=1e-3)
+
+
+# --------------------------------------------------- fatal ComfyUI errors (no retry)
+def test_rejected_workflow_fails_the_job_without_a_retry():
+    """A 400 with node_errors is the graph, not the node: another node would spend another pass."""
+    node = MockNode(reject_first=99)
+    try:
+        jobs = [Job(f"j{i}", lambda ep: ComfyClient(ep).queue({"meta": {}})) for i in range(2)]
+        msgs = []
+        res = run_pool(jobs, [node.url], log=msgs.append)
+        assert node.rejected == 1, "the job was retried, which a rejected graph must never be"
+        assert res.failed and "rejected the workflow" in res.failed["j0"]
+        assert "simulated: value not in the list" in res.failed["j0"]
+        assert res.failed["j1"].startswith("ComfyUI rejected or failed the workflow")
+        assert any(m.startswith("[fatal]") for m in msgs) and not any(m.startswith("[retry]") for m in msgs)
+    finally:
+        node.close()
+
+
+def _render_job(ep: str):
+    c = ComfyClient(ep)
+    return c.wait(c.queue({"meta": {"kind": "image"}}), poll=0)
+
+
+def test_execution_error_is_fatal_and_carries_the_node_message():
+    """A failure reported in /history after the prompt was accepted is the same on every node."""
+    node = MockNode(exec_error_first=99)
+    try:
+        c = ComfyClient(node.url)
+        with pytest.raises(ComfyFatal, match="simulated CUDA out of memory"):
+            c.wait(c.queue({"meta": {}}), poll=0)
+        msgs = []
+        res = run_pool([Job(f"j{i}", _render_job) for i in range(2)], [node.url], log=msgs.append)
+        assert node.prompts == 2, "the fatal job was retried instead of failing once"
+        assert "simulated CUDA out of memory" in res.failed["j0"]
+        assert not any(m.startswith("[retry]") for m in msgs)
+    finally:
+        node.close()
+
+
+def test_one_broken_workflow_does_not_knock_out_the_pool():
+    """No endpoint is dropped and no retry is queued: the run stops with the ComfyUI text instead."""
+    bad, good = MockNode(reject_first=99), MockNode(render_seconds=0.1)
+    try:
+        jobs = [Job(f"j{i}", lambda ep: ComfyClient(ep).queue({"meta": {"kind": "image"}})) for i in range(6)]
+        res = run_pool(jobs, [bad.url, good.url], log=lambda *_: None)
+        assert bad.rejected == 1
+        assert res.stop_reason.startswith("ComfyUI rejected or failed the workflow")
+        assert set(res.failed) | set(res.results) == {j.key for j in jobs}
+    finally:
+        bad.close()
+        good.close()
+
+
+# ------------------------------------------------------------ the 22-frame guard
+def _clip(path: Path, frames: int, audio: bool = True) -> Path:
+    args = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x36:r=24:d=3"]
+    if audio:
+        args += ["-f", "lavfi", "-i", "sine=f=440:d=3"]
+    args += ["-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+    if audio:
+        args += ["-c:a", "aac", "-shortest"]
+    subprocess.run(args + [str(path)], check=True)
+    return path
+
+
+def test_a_good_guide_clip_passes_the_guard(tmp_path):
+    clip = _clip(tmp_path / "guide.mp4", GUIDE_FRAMES)
+    assert media.frame_count(clip) == GUIDE_FRAMES and media.has_audio(clip)
+    check_guide_clip(clip)  # does not raise
+
+
+def test_a_guide_clip_of_the_wrong_length_is_refused(tmp_path):
+    short = _clip(tmp_path / "short.mp4", GUIDE_FRAMES - 2)
+    with pytest.raises(ValueError, match=f"has {GUIDE_FRAMES - 2} video frames, not {GUIDE_FRAMES}"):
+        check_guide_clip(short)
+
+
+def test_a_guide_clip_without_sound_is_refused(tmp_path):
+    silent = _clip(tmp_path / "silent.mp4", GUIDE_FRAMES, audio=False)
+    assert not media.has_audio(silent)
+    with pytest.raises(ValueError, match="no audio stream"):
+        check_guide_clip(silent)
+
+
+def test_the_final_pass_checks_the_guide_before_uploading_or_sampling(tmp_path):
+    node = MockNode(render_seconds=0)
+    try:
+        sb = load(ROOT / "examples" / "storyboard.yaml")
+        seg = sb.segments[1]
+        seg.guide_clip = str(_clip(tmp_path / "bad.mp4", GUIDE_FRAMES - 1))
+        seg.frames = 141
+        with pytest.raises(ValueError, match="not 22"):
+            Renderer(sb, TEMPLATES, tmp_path).segment_node(node.url, seg, "final", "final")
+        assert node.prompts == 0, "the guide was uploaded and sampled before it was checked"
+    finally:
+        node.close()
+
 
 
 def test_parallel_is_faster_than_sequential(nodes, tmp_path):

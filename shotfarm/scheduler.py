@@ -4,6 +4,11 @@ One worker thread per endpoint pulls the next job from a shared queue, so fast
 nodes take more work and a slow or dead node can't hold the film hostage.
 Failed jobs are retried on whichever node is free next. Every attempt is logged
 to a timeline so we can plot node utilisation and compute the real speedup.
+
+One class of error is not retried: a ComfyUI rejection (400 with node_errors) or
+a node that raised mid-execution (a /history execution error) is a fault in the
+workflow, not in the node, so the job fails at once and the pool stops. Retrying
+it on another node would only buy another full sampling pass for the same error.
 """
 from __future__ import annotations
 
@@ -14,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .budget import Budget, BudgetExceeded
+from .comfy import ComfyFatal
 
 
 @dataclass
@@ -103,7 +109,18 @@ def run_pool(
                         budget.book(ev.end - ev.start)  # the money is spent; the cap only stops new work
                         log(f"[budget] {e}: no more jobs will be dispatched")
                         stop(f"budget cap ${budget.max_usd:.2f} reached: {e}")
-            except Exception as e:  # noqa: BLE001 - any node error is retryable
+            except ComfyFatal as e:
+                # A broken graph is broken on every node: no retry, no dropped node, and the run
+                # stops dispatching rather than paying for the same error on each remaining job.
+                ev = Event(job.key, ep, start - t0, time.time() - t0, False, str(e))
+                with lock:
+                    out.timeline.append(ev)
+                    out.failed[job.key] = str(e)
+                    remaining[0] -= 1
+                log(f"[fatal] {job.key} on {ep}: {e}")
+                stop(f"ComfyUI rejected or failed the workflow, not retried: {e}")
+                return
+            except Exception as e:  # noqa: BLE001 - any other node error is retryable
                 ev = Event(job.key, ep, start - t0, time.time() - t0, False, repr(e))
                 with lock:
                     out.timeline.append(ev)

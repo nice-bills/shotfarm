@@ -4,6 +4,10 @@ Speaks the subset of the ComfyUI API ShotFarm uses. Each /prompt "renders" for
 `render_seconds` (simulating H3's ~2 min per 5 s clip, scaled down), then
 produces a real MP4 (test pattern + tone) or PNG with ffmpeg, so stitching and
 seam metrics run on genuine media.
+
+Failures can be injected on demand: `fail_first` answers 500 (a node problem, retryable),
+`reject_first` answers 400 with node_errors (a bad workflow) and `exec_error_first` accepts
+the prompt then reports an execution error in /history. The last two are fatal, not retryable.
 """
 from __future__ import annotations
 
@@ -20,12 +24,17 @@ from urllib.parse import parse_qs, urlparse
 
 
 class MockNode:
-    def __init__(self, render_seconds: float = 0.5, fail_first: int = 0):
+    def __init__(self, render_seconds: float = 0.5, fail_first: int = 0,
+                 reject_first: int = 0, exec_error_first: int = 0):
         self.render_seconds = render_seconds
-        self.fail_first = fail_first
+        self.fail_first = fail_first          # first N /prompt calls answer 500 (a node problem)
+        self.reject_first = reject_first      # first N answer 400 with node_errors (a bad workflow)
+        self.exec_error_first = exec_error_first  # first N run, then report an execution error
         self.dir = Path(tempfile.mkdtemp(prefix="mocknode_"))
         self.history: dict[str, dict] = {}
         self.prompts = 0
+        self.rejected = 0
+        self.exec_errors = 0
         self.lock = threading.Lock()  # one GPU = one job at a time
         node = self
 
@@ -66,9 +75,29 @@ class MockNode:
                     wf = json.loads(body)["prompt"]
                     with node.lock:
                         node.prompts += 1
+                        if node.rejected < node.reject_first:
+                            node.rejected += 1
+                            # Exactly what ComfyUI answers a graph whose node rejects an input.
+                            return self._send(400, json.dumps({
+                                "error": {"type": "prompt_outputs_failed_validation",
+                                          "message": "Prompt outputs failed validation"},
+                                "node_errors": {"9": {"errors": [{
+                                    "type": "value_not_in_list",
+                                    "message": "simulated: value not in the list of allowed values",
+                                    "details": "KSampler.sampler_name"}]}}}).encode())
                         if node.prompts <= node.fail_first:
                             return self._send(500, b'{"error":"simulated node failure"}')
                     pid = uuid.uuid4().hex
+                    if node.exec_errors < node.exec_error_first:
+                        node.exec_errors += 1
+                        # The prompt is accepted, then the node raises: this only shows in /history.
+                        node.history[pid] = {
+                            "status": {"status_str": "error", "completed": False, "messages": [[
+                                "execution_error", {"node_id": "9", "node_type": "KSampler",
+                                                    "exception_message": "simulated CUDA out of memory"}]]},
+                            "outputs": {},
+                        }
+                        return self._send(200, json.dumps({"prompt_id": pid}).encode())
                     threading.Thread(target=node._render, args=(pid, wf), daemon=True).start()
                     return self._send(200, json.dumps({"prompt_id": pid}).encode())
                 self._send(404, b"{}")

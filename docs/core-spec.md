@@ -10,7 +10,8 @@ MEXC price quote is phase 3. Nothing here talks to a real network; tests use moc
   (`json.dumps(..., sort_keys=True, separators=(",", ":"))`) of `{"v": 1, "kind", "recipe", "parents"}`.
 - **Key on the recipe, never on output bytes.** Renders and ffmpeg cuts are not byte-reproducible.
 - Recipe for a render node includes: template *content* hash (sha256 of canonical template JSON, not its path),
-  every filled value except uploaded file names (prompt, seed, seconds, frames, width, height, fps, audio),
+  every filled value except uploaded file names (prompt, seed, seconds, frames, width, height,
+  draft width and height, fps, audio),
   `GUIDE_FRAMES`, and an optional `model` tag from farm config. File inputs appear only as parent keys.
 - Recipe for a derived node (frame extract, cut, trim) includes the operation and its numeric
   parameters (frame indices, e.g. `{"op": "cut", "start_frame": 74, "frames": 22}`), parents = source node keys.
