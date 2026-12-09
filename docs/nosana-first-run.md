@@ -21,3 +21,9 @@ The final pass of draft-then-parallel needs `MiniMaxH3AddGuide` (guide clip at t
 1. Our own image: `FROM nosana/comfyui:2.0.11`, upgrade ComfyUI to a pinned release >= v0.34.0, publish it (GHCR or Docker Hub, public), and point the job definition at it. Most reliable; publishing is the user's call.
 2. Ask Nosana (Discord) for a newer `nosana/comfyui` image. Free, but we don't control when.
 3. Fallback with today's image: first+last-frame finals through `MiniMaxH3ImageToVideo`. This is the plain pinned-ends method that stalls motion at joins, so it is the baseline to beat, not our method.
+
+## Our image (option 1, done 9 Dec)
+- `ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2` (digest `sha256:96d51541a6b8ead6803c8a7db93608c011ee6c2b9ac1224b85c17fdf739691db`), public.
+- Built by `.github/workflows/comfyui-image.yml` from `docker/Dockerfile`: `nosana/comfyui:2.0.11` with ComfyUI moved to v0.47.0, ComfyUI-Manager removed. CI starts it on CPU and checks `MiniMaxH3AddGuide` imports.
+- Use: `python3 nosana/farm.py up --count 1 --timeout-min 60 --image ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2`, then `shotfarm check --wait-min 30 --save out/nodes`.
+- Not yet run on a Nosana GPU. The node may need to pull the full ~4 GB image from GHCR, so expect a slower first start.
