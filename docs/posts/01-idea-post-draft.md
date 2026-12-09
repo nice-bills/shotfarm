@@ -29,14 +29,14 @@ way, with one GPU making one clip after another.
 
 ## A flipbook where every page is a GPU
 Think of a flipbook. Every page is a GPU. Instead of renting one GPU for hours while it renders the whole video clip by clip, you
-rent a bunch of GPUs on Nosana for a short time, each one renders a small part of the video, and then you clip them together.
+rent a bunch of GPUs on Nosana for a short time. Each GPU renders one shot, and then you clip the shots together.
 
 [CHECK] Here are the honest numbers from our cost model so far. It isn't cheaper in total, because every GPU takes a few minutes
-to start, and you pay for that too. For a 2-minute film, 8 GPUs cost about $0.64 against $0.42 for one GPU, but finish in about 10 minutes
+to start, and you pay for that too. For a 2-minute film, 8 GPUs cost about $0.64 against $0.42 for one GPU, but they finish in about 10 minutes
 instead of 52. The money saving comes from the next part.
 
-The Arweave part makes it like GitHub for a film. Every finished shot is stored permanently. If you change one scene, ShotFarm
-renders that scene again, plus the one right after it so the join stays smooth. It reuses everything else. Anyone can take the film,
+The Arweave part makes it like GitHub for a film. Every finished shot is stored permanently. If you change one shot, ShotFarm
+renders that shot again, plus the one right after it so the join stays smooth. It reuses everything else. Anyone can take the film,
 change the part they don't like, and publish their own version, and the old version keeps working.
 
 ## The hard part is the joins
@@ -57,14 +57,14 @@ Here's what's built. So far I've only tested it on fake GPU nodes.
 - Each join gets a score for how smooth it is.
 - Every shot is stored permanently, and an edit re-renders 2 or 3 shots and reuses the rest.
 
-What isn't done yet is real GPU runs on Nosana, using the hackathon credits, and the first public film.
+I haven't run it on real Nosana GPUs with the hackathon credits yet, and I haven't made the first public film.
 
 Here's what worries me. Maybe it won't work out, and maybe people won't use it, because cool things keep coming out, like Google's Veo.
-Those are expensive, and people associate expensive with good. And honestly, they are good.
+Those are expensive, and people associate expensive with good. And they are good.
 
 ## What I'd like from you
-Try it out. Try to break it. If you have suggestions, bring them up, and follow along. One thing I'd love to build is this. If a film
-someone made with AI doesn't suit you, you pick one scene and remake it the way you want.
+Try it out. Try to break it. If you have suggestions, bring them up, and follow along. One feature I'd love to build lets you take
+someone's AI film, pick the one scene that doesn't suit you, and remake it the way you want.
 
 The code is at [GitHub link]. In the next post I'll share the first real numbers from Nosana.
 
