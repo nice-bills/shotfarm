@@ -18,7 +18,8 @@ from pathlib import Path
 
 import pytest
 
-from shotfarm.strategies import _RECIPE_VALUES, _ROLES
+from shotfarm.strategies import DRAFT_MEGAPIXELS, _RECIPE_VALUES, _ROLES, draft_size, final_frames
+from shotfarm.storyboard import frames_for, load
 from shotfarm.workflow import fill, placeholders
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,23 +32,33 @@ _WHOLE = re.compile(r"^\{\{[A-Z_]+\}\}$")
 # per role it uploaded. A template may only ask for placeholders in this set.
 SHOTFARM_VALUES = set(_RECIPE_VALUES) | set(_ROLES)
 
-# Realistic values, one set per template. The lengths are what the runner computes
-# for a 5 s segment (124 frames), and 141 for a guided final (124 + 17).
+# Sizes and lengths come from the real storyboard and the real functions, so this file
+# cannot drift from the runner: a 5 s segment is frames_for(5) = 124 frames, a guided
+# final is final_frames(124) = 141, and the draft is draft_size(1280, 768) = 640x384.
+SB = load(ROOT / "examples" / "storyboard.yaml")
+W, H = SB.width, SB.height
+BASE = frames_for(SB.segments[0].seconds, SB.fps)
+FINAL = final_frames(BASE)
+DRAFT_W, DRAFT_H = draft_size(W, H)
+
+# Realistic values, one set per template.
 _PROMPT = "Wide shot of a lighthouse at dusk, slow swell, gulls. Audio: wind and surf."
 VALUES = {
-    "image.json": {"PROMPT": _PROMPT, "SEED": 1000, "WIDTH": 1344, "HEIGHT": 768},
-    "i2v.json": {"PROMPT": _PROMPT, "SEED": 1001, "SECONDS": 5, "FRAMES": 124,
-                 "WIDTH": 1344, "HEIGHT": 768, "FIRST_FRAME": "shotfarm_kf_000.png"},
-    "fl2v.json": {"PROMPT": _PROMPT, "SEED": 1002, "SECONDS": 5, "FRAMES": 124,
-                  "WIDTH": 1344, "HEIGHT": 768, "FIRST_FRAME": "shotfarm_kf_000.png",
+    "image.json": {"PROMPT": _PROMPT, "SEED": 1000, "WIDTH": W, "HEIGHT": H},
+    "i2v.json": {"PROMPT": _PROMPT, "SEED": 1001, "SECONDS": 5, "FRAMES": BASE,
+                 "WIDTH": W, "HEIGHT": H, "FIRST_FRAME": "shotfarm_kf_000.png"},
+    "fl2v.json": {"PROMPT": _PROMPT, "SEED": 1002, "SECONDS": 5, "FRAMES": BASE,
+                  "WIDTH": W, "HEIGHT": H, "FIRST_FRAME": "shotfarm_kf_000.png",
                   "LAST_FRAME": "shotfarm_kf_001.png"},
-    "draft.json": {"PROMPT": _PROMPT, "SEED": 1003, "SECONDS": 5, "FRAMES": 124,
-                   "WIDTH": 1344, "HEIGHT": 768, "FIRST_FRAME": "shotfarm_kf_000.png"},
-    "draft_pinned.json": {"PROMPT": _PROMPT, "SEED": 1004, "SECONDS": 5, "FRAMES": 124,
-                          "WIDTH": 1344, "HEIGHT": 768, "FIRST_FRAME": "shotfarm_kf_000.png",
+    "draft.json": {"PROMPT": _PROMPT, "SEED": 1003, "SECONDS": 5, "FRAMES": BASE,
+                   "DRAFT_WIDTH": DRAFT_W, "DRAFT_HEIGHT": DRAFT_H,
+                   "FIRST_FRAME": "shotfarm_kf_000.png"},
+    "draft_pinned.json": {"PROMPT": _PROMPT, "SEED": 1004, "SECONDS": 5, "FRAMES": BASE,
+                          "DRAFT_WIDTH": DRAFT_W, "DRAFT_HEIGHT": DRAFT_H,
+                          "FIRST_FRAME": "shotfarm_kf_000.png",
                           "LAST_FRAME": "shotfarm_kf_001.png"},
-    "final.json": {"PROMPT": _PROMPT, "SEED": 1005, "SECONDS": 5, "FRAMES": 141,
-                   "WIDTH": 1344, "HEIGHT": 768, "GUIDE_CLIP": "shotfarm_guide_001.mp4",
+    "final.json": {"PROMPT": _PROMPT, "SEED": 1005, "SECONDS": 5, "FRAMES": FINAL,
+                   "WIDTH": W, "HEIGHT": H, "GUIDE_CLIP": "shotfarm_guide_001.mp4",
                    "LAST_FRAME": "shotfarm_anchor_001.png"},
 }
 
@@ -57,8 +68,9 @@ EXPECTED = {
     "image.json": {"PROMPT", "SEED", "WIDTH", "HEIGHT"},
     "i2v.json": {"PROMPT", "SEED", "FRAMES", "WIDTH", "HEIGHT", "FIRST_FRAME"},
     "fl2v.json": {"PROMPT", "SEED", "FRAMES", "WIDTH", "HEIGHT", "FIRST_FRAME", "LAST_FRAME"},
-    "draft.json": {"PROMPT", "SEED", "FRAMES", "FIRST_FRAME"},
-    "draft_pinned.json": {"PROMPT", "SEED", "FRAMES", "FIRST_FRAME", "LAST_FRAME"},
+    "draft.json": {"PROMPT", "SEED", "FRAMES", "FIRST_FRAME", "DRAFT_WIDTH", "DRAFT_HEIGHT"},
+    "draft_pinned.json": {"PROMPT", "SEED", "FRAMES", "FIRST_FRAME", "LAST_FRAME",
+                          "DRAFT_WIDTH", "DRAFT_HEIGHT"},
     "final.json": {"PROMPT", "SEED", "FRAMES", "WIDTH", "HEIGHT", "GUIDE_CLIP", "LAST_FRAME"},
 }
 
@@ -287,14 +299,49 @@ def test_the_final_template_guides_the_head_and_pins_the_tail(catalog):
 def test_the_drafts_are_cheaper_than_the_finals():
     """A draft that renders at full size would make the animatic as expensive as the film."""
     for name in ("draft.json", "draft_pinned.json"):
-        wf = json.loads((ROOT / "workflows" / name).read_text())
+        wf = _filled(ROOT / "workflows" / name)
         node = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3ImageToVideo")
         width, height = node["inputs"]["width"], node["inputs"]["height"]
         assert isinstance(width, int) and isinstance(height, int), (
-            f"{name}: the draft resolution must be fixed in the JSON, not taken from the storyboard")
+            f"{name}: the draft size must be filled from DRAFT_WIDTH/DRAFT_HEIGHT as numbers")
         assert width % 32 == 0 and height % 32 == 0, f"{name}: {width}x{height} is not a multiple of 32"
-        assert width * height < 0.5 * 1344 * 768, f"{name}: {width}x{height} is not a low-res draft"
+        assert 0.2e6 <= width * height <= 0.33e6, f"{name}: {width}x{height} is not a ~0.3 MP draft"
+        assert abs((width / height) / (W / H) - 1) < 0.01, (
+            f"{name}: {width}x{height} does not keep the storyboard's {W}x{H} ratio, "
+            "so the animatic would be cropped differently from the film")
     # The final pass follows the storyboard's size, so it stays placeholders.
     final = next(n for n in json.loads((ROOT / "workflows" / "final.json").read_text()).values()
                  if n["class_type"] == "MiniMaxH3ImageToVideo")
     assert final["inputs"]["width"] == "{{WIDTH}}" and final["inputs"]["height"] == "{{HEIGHT}}"
+
+
+# ----------------------------------------------------------------- draft size
+@pytest.mark.parametrize("width,height,expected", [
+    (1280, 768, (640, 384)),    # 5:3, the test film
+    (768, 1280, (384, 640)),    # the portrait mirror
+    (1920, 1080, (736, 416)),   # 16:9: the best 32-aligned fit under the target
+])
+def test_draft_size_keeps_the_ratio_on_the_32_grid(width, height, expected):
+    got = draft_size(width, height)
+    assert got == expected
+    dw, dh = got
+    assert dw % 32 == 0 and dh % 32 == 0
+    assert 0.2e6 <= dw * dh <= 1.1 * DRAFT_MEGAPIXELS * 1e6
+    assert abs((dw / dh) / (width / height) - 1) < 0.01
+
+
+def test_draft_size_for_a_square_storyboard():
+    dw, dh = draft_size(1024, 1024)
+    assert dw == dh and dw % 32 == 0
+    assert 0.2e6 <= dw * dh <= 1.1 * DRAFT_MEGAPIXELS * 1e6
+    assert abs(dw / dh - 1) < 0.01
+
+
+def test_the_real_templates_draft_and_final_agree_on_framing():
+    """H3 stretches the first frame but centre-crops last frames and guides: ratios must match."""
+    for name in ("draft.json", "draft_pinned.json", "final.json"):
+        wf = _filled(ROOT / "workflows" / name)
+        node = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3ImageToVideo")
+        assert abs((node["inputs"]["width"] / node["inputs"]["height"]) / (W / H) - 1) < 0.01, (
+            f"{name}: draft and film disagree on the aspect ratio, so framing moves at every join")
+

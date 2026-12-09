@@ -78,8 +78,8 @@
     0
    ],
    "prompt": "{{PROMPT}}",
-   "width": 736,
-   "height": 416,
+   "width": "{{DRAFT_WIDTH}}",
+   "height": "{{DRAFT_HEIGHT}}",
    "length": "{{FRAMES}}",
    "first_frame": [
     "8",

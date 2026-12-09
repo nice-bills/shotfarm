@@ -37,6 +37,51 @@ from .store import Store
 from .workflow import fill, load_template
 
 GUIDE_FRAMES = 22  # H3 guide clips must be 5, 22, 39... frames; 22 is ~0.9 s of motion and sound
+DRAFT_MEGAPIXELS = 0.3   # the animatic only has to fix motion and sound, not look finished
+GRID = 32                # H3 wants multiples of 32; it is also how the drafts snap to the ratio
+
+
+def draft_size(width: int, height: int, megapixels: float = DRAFT_MEGAPIXELS,
+               step: int = GRID) -> tuple[int, int]:
+    """Draft resolution for a storyboard size: the storyboard's ratio on the 32 grid, ~0.3 MP.
+
+    A draft at another ratio would not line up with the film: H3 stretches the first frame
+    to the model size but centre-crops last-frame and guide images, so a 16:9 animatic under
+    a 5:3 film moves the framing at every join. So the draft keeps the ratio (within 1%:
+    some ratios have no exact 32 multiple) and takes the 32-aligned pair closest to the
+    target area. 1280x768 -> 640x384; portrait mirrors it.
+
+    Whichever pair wins, the animatic's own ratio is what decides the framing, not its size.
+    """
+    if width <= 0 or height <= 0:
+        raise ValueError(f"storyboard size {width}x{height} is not positive")
+    target = megapixels * 1_000_000
+    aspect = width / height
+    best, best_gap = (step, step), float("inf")
+    near, near_err = (step, step), float("inf")
+    w = step
+    # 4x the target bounds the search: no ratio-matched pair that far out is ever closer.
+    while w * w <= 4 * target:
+        h = max(round(w / aspect / step) * step, step)
+        err = abs(w / h - aspect) / aspect
+        if err < near_err:
+            near, near_err = (w, h), err
+        gap = abs(w * h - target)
+        if err <= 0.01 and gap < best_gap:
+            best, best_gap = (w, h), gap
+        w += step
+    if best_gap < float("inf"):
+        return best
+    return near  # no 32-aligned pair within 1%: take the closest the grid allows
+
+
+def final_frames(base: int) -> int:
+    """Generated length of a guided final: the kept frames plus the guide frames H3 must produce.
+
+    A guided segment generates base + 17 frames to stay on H3's 5 + 17k grid; the 22 guide
+    frames are cut afterwards, so it keeps base - 5. Both come from GUIDE_FRAMES.
+    """
+    return base + GUIDE_FRAMES - 5
 
 
 @dataclass
@@ -56,7 +101,8 @@ class Templates:
 
 
 _KIND = {"i2v": "seq", "fl2v": "fl2v", "draft": "draft", "draft_pinned": "draft_pinned", "final": "final"}
-_RECIPE_VALUES = ("PROMPT", "SEED", "SECONDS", "FRAMES", "WIDTH", "HEIGHT", "AUDIO")
+_RECIPE_VALUES = ("PROMPT", "SEED", "SECONDS", "FRAMES", "WIDTH", "HEIGHT", "DRAFT_WIDTH",
+                  "DRAFT_HEIGHT", "AUDIO")
 _ROLES = ("FIRST_FRAME", "LAST_FRAME", "GUIDE_CLIP")
 
 
@@ -74,8 +120,11 @@ class Renderer:
 
     def _values(self, seg: Segment | None, prompt: str, seed: int, seconds: float = 5, **files) -> dict:
         frames = seg.frames if seg and seg.frames else frames_for(seconds, self.sb.fps)
+        dw, dh = draft_size(self.sb.width, self.sb.height)
         v = {"PROMPT": prompt, "SEED": seed, "SECONDS": seconds, "FRAMES": frames,
-             "WIDTH": self.sb.width, "HEIGHT": self.sb.height, "AUDIO": seg.audio if seg else ""}
+             "WIDTH": self.sb.width, "HEIGHT": self.sb.height,
+             # The animatic must keep the film's ratio or the framing moves at every join.
+             "DRAFT_WIDTH": dw, "DRAFT_HEIGHT": dh, "AUDIO": seg.audio if seg else ""}
         v.update(files)
         return v
 

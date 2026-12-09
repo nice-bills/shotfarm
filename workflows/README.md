@@ -8,8 +8,8 @@ The files here are those workflows. `farm.example.yaml` points at them.
 | `image.json` | `{{PROMPT}}` `{{SEED}}` `{{WIDTH}}` `{{HEIGHT}}` | all | 5-frame text-to-video (T2VA). ShotFarm keeps the first frame as a keyframe. |
 | `i2v.json` | + `{{FRAMES}}` `{{FIRST_FRAME}}` | `sequential` | first frame -> clip |
 | `fl2v.json` | + `{{LAST_FRAME}}` | `parallel` | first + last frame -> clip |
-| `draft.json` | `{{PROMPT}}` `{{SEED}}` `{{FRAMES}}` `{{FIRST_FRAME}}` | `draft-parallel` | `i2v` at a fixed 736x416 |
-| `draft_pinned.json` | + `{{LAST_FRAME}}` | `draft-parallel` (edits) | `fl2v` at a fixed 736x416 |
+| `draft.json` | `{{PROMPT}}` `{{SEED}}` `{{FRAMES}}` `{{FIRST_FRAME}}` `{{DRAFT_WIDTH}}` `{{DRAFT_HEIGHT}}` | `draft-parallel` | `i2v` at the storyboard's ratio, ~0.3 MP (1280x768 -> 640x384) |
+| `draft_pinned.json` | + `{{LAST_FRAME}}` | `draft-parallel` (edits) | `fl2v` at the storyboard's ratio, ~0.3 MP |
 | `final.json` | `{{PROMPT}}` `{{SEED}}` `{{WIDTH}}` `{{HEIGHT}}` `{{FRAMES}}` `{{GUIDE_CLIP}}` `{{LAST_FRAME}}` | `draft-parallel` | guide clip + its sound at frame 0, animatic frame pinned at the end |
 
 A placeholder that is the entire value becomes a typed value, so numbers stay numbers.
@@ -68,7 +68,8 @@ Re-capture the catalog after changing the image: `python -m shotfarm check --wai
 | `{{SEED}}` | Per-segment seed |
 | `{{FRAMES}}` | Frame count on H3's 17k+5 grid, for the node's `length` input. Always use this in `final`, whose length differs from the segment's |
 | `{{SECONDS}}` | Segment length (4–15) |
-| `{{WIDTH}}` `{{HEIGHT}}` | Output size, multiples of 32 |
+| `{{WIDTH}}` `{{HEIGHT}}` | Output size, multiples of 32 (`final`, `i2v`, `fl2v`, `image`) |
+| `{{DRAFT_WIDTH}}` `{{DRAFT_HEIGHT}}` | Draft size: the storyboard's ratio on the 32 grid, no larger than 0.3 MP, so the animatic frames and the film frame the same way |
 | `{{FIRST_FRAME}}` | Uploaded first-frame image name (LoadImage node) |
 | `{{LAST_FRAME}}` | Uploaded last-frame image name (fl2v / final) |
 | `{{GUIDE_CLIP}}` | Uploaded 22-frame MP4 with sound (LoadVideo node; final only) |
