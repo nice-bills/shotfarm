@@ -75,7 +75,8 @@ Seam metrics: `video_jump` = pixel change across the join ÷ median in-clip fram
 - [ ] Full matrix: 3 strategies × {1, 2, 4, 8} GPUs × {30 s, 60 s}, with repeats. Record cold starts and failures
 - [ ] Charts: speedup curve, cost per finished minute, seam metrics, GPU timeline (Gantt)
 - [ ] Blind A/B of seams between strategies
-- [ ] Write and publish the HackerNoon post, including where the method falls short
+- [x] Idea post submitted to HackerNoon (Dec 9 2026, in review)
+- [ ] Progress post with Nosana deployment ID (due Jan 5), final post with results and where the method falls short (by Feb 20)
 - [ ] Optional follow-up post on how the Nosana credits were used (separate $450 × 15 prize; tags: GPU Marketplace / GPU Cloud / AI Compute / AI Infrastructure)
 
 ## Known risks / open questions
