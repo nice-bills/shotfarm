@@ -26,4 +26,7 @@ The final pass of draft-then-parallel needs `MiniMaxH3AddGuide` (guide clip at t
 - `ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2` (digest `sha256:96d51541a6b8ead6803c8a7db93608c011ee6c2b9ac1224b85c17fdf739691db`), public.
 - Built by `.github/workflows/comfyui-image.yml` from `docker/Dockerfile`: `nosana/comfyui:2.0.11` with ComfyUI moved to v0.47.0, ComfyUI-Manager removed. CI starts it on CPU and checks `MiniMaxH3AddGuide` imports.
 - Use: `python3 nosana/farm.py up --count 1 --timeout-min 60 --image ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2`, then `shotfarm check --wait-min 30 --save out/nodes`.
-- Not yet run on a Nosana GPU. The node may need to pull the full ~4 GB image from GHCR, so expect a slower first start.
+- Run 3 (9 Dec): deployment `GUtzYKjhU6FBEi9VzjgxUHj4i8ivck1RH72yEcnh6Gdr`, one RTX 5090 (31 GB). Nosana said online after 4.3 min, ComfyUI 0.47.0 answered after 7.3 min, stopped at 7.4 min, about $0.06. `shotfarm check`: 1/1 healthy, `MiniMaxH3AddGuide` and `MiniMaxH3ImageToVideo` present, 1097 node types.
+- Inputs as seen on the node (full list in `nosana/nodes/object_info-comfyui-0.47.0.json`):
+  - `MiniMaxH3AddGuide`: required `positive`, `latent`, `frame_idx`; optional `vae`, `audio_vae`, `image`, `audio`.
+  - `MiniMaxH3ImageToVideo`: required `clip`, `vae`, `prompt`, `width`, `height`, `length`; optional `first_frame`, `last_frame`.
