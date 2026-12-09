@@ -278,6 +278,17 @@ def market_price(market: dict) -> tuple[float | None, str]:
     return None, "no price available"
 
 
+def with_image(job: dict, image: str) -> dict:
+    """The job with every container op running `image` instead (same models, port, GPU)."""
+    job = json.loads(json.dumps(job))
+    ops = [op for op in job.get("ops", []) if op.get("type") == "container/run"]
+    if not ops:
+        raise SystemExit("--image: the job definition has no container/run op")
+    for op in ops:
+        op.setdefault("args", {})["image"] = image
+    return job
+
+
 def load_job_definition(api: Api | None, template: str, offline: bool) -> tuple[dict, str]:
     """The H3 ComfyUI container. Live template first, committed copy as fallback."""
     local = json.loads(DEFAULT_JOB.read_text())
@@ -428,6 +439,9 @@ def cmd_up(a) -> int:
             f"(cap ${a.max_usd:.2f})")
 
     job_definition, job_src = load_job_definition(api, a.template, offline)
+    if a.image:
+        job_definition = with_image(job_definition, a.image)
+        job_src += f", image {a.image}"
     log(f"job definition: {job_src}")
     index_of_first = len(state["deployments"]) + 1
     bodies = plan_up(a.count, index_of_first, prefix, run_id, market, a.timeout_min, job_definition)
@@ -1006,6 +1020,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"job timeout in minutes (default {DEFAULT_TIMEOUT_MIN})")
     up.add_argument("--template", default=DEFAULT_TEMPLATE,
                     help=f"Nosana template id to copy the job definition from (default {DEFAULT_TEMPLATE})")
+    up.add_argument("--image", default=None,
+                    help="run this container image instead of the template's "
+                         "(e.g. ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-1)")
     up.add_argument("--prefix", default=None, help=f"deployment name prefix (default {DEFAULT_PREFIX})")
     up.add_argument("--offline", action="store_true",
                     help="use nosana/h3-i2v-job.json instead of the live template")

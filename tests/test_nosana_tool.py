@@ -719,3 +719,11 @@ def test_up_gives_up_fast_on_nosana_job_errors_and_stops(fake, tmp_path):
     assert r.returncode == 2, r.stdout + r.stderr
     assert "failed on Nosana" in r.stdout and "3000 seconds" in r.stdout
     assert len(srv.stop_calls) == 1
+
+
+def test_image_override_replaces_only_the_container_image(api, tmp_path):
+    img = "ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-1"
+    r = run(["up", "--count", "1", "--image", img, "--dry-run"], api, tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert img in r.stdout and "nosana/comfyui:2.0.11" not in r.stdout
+    assert "minimax_h3_fl2v_turbo_8step" in r.stdout  # models untouched
