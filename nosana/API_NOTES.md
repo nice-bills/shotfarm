@@ -244,3 +244,4 @@ choice: FL2VA weights only, which is what first/last-frame pinning needs).
 - We call the REST deployments API, not `@nosana/kit`, so the kit 2.27.0 upgrade needs no change here.
 - A 10% network fee is added on top of the job price. The fee for the full timeout is escrowed up front; only time used is charged. `farm.py` cost guard, `quote` and the `max_usd` cap all include it.
 - A job's timeout can't exceed the market limit (12 h now). `farm.py up` refuses `--timeout-min` above 720.
+- Credit-paid jobs need a timeout of at least 3000 s (50 min). A 30 min job got no node; the deployment sat RUNNING with `online: false` and logged `JOB_LIST_ERROR` events every few minutes (`GET /deployments/{id}/events`), and no job ran, so nothing was billed. `farm.py up` now refuses timeouts under 50 min and gives up after two `*_ERROR` events instead of waiting out `--wait-min`.

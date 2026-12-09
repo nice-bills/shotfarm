@@ -56,7 +56,8 @@ class FakeNosana:
     def __init__(self, ready_after: float = 0.03, stop_after: float = 0.03, *,
                  create_delay: float = 0.0, create_response: str = "json",
                  get_error: bool = False, never_ready: bool = False,
-                 price_missing: bool = False, stop_error: bool = False):
+                 price_missing: bool = False, stop_error: bool = False,
+                 job_errors: list[str] | None = None):
         self.ready_after = ready_after
         self.stop_after = stop_after
         self.create_delay = create_delay
@@ -65,6 +66,7 @@ class FakeNosana:
         self.never_ready = never_ready
         self.price_missing = price_missing
         self.stop_error = stop_error
+        self.job_errors = job_errors or []
         self.deployments: dict[str, dict] = {}
         self.created: list[dict] = []
         self.calls: list[tuple[str, str]] = []
@@ -121,6 +123,9 @@ class FakeNosana:
                     return self._send(401, {"message": "Unauthorized"})
                 if path == "/deployments":
                     return self._send(200, fake.listing(self.path))
+                if path.startswith("/deployments/") and path.endswith("/events"):
+                    return self._send(200, {"events": [
+                        {"type": "JOB_LIST_ERROR", "message": m} for m in fake.job_errors]})
                 if path.startswith("/deployments/"):
                     if fake.get_error:
                         return self._send(500, {"error": "internal"})
@@ -326,7 +331,7 @@ def all_stopped(api, ids) -> bool:
 # dry run
 # --------------------------------------------------------------------------- #
 def test_dry_run_prints_exact_body_and_calls_nothing(api, tmp_path):
-    r = run(["up", "--count", "2", "--timeout-min", "45", "--dry-run"], api, tmp_path)
+    r = run(["up", "--count", "2", "--timeout-min", "60", "--dry-run"], api, tmp_path)
     assert r.returncode == 0, r.stderr
     assert api.calls == [], f"dry run made calls: {api.calls}"
     assert "POST " + api.base + "/deployments/create" in r.stdout
@@ -335,7 +340,7 @@ def test_dry_run_prints_exact_body_and_calls_nothing(api, tmp_path):
     for b in bodies:
         assert b["strategy"] == "SIMPLE"
         assert b["replicas"] == 1
-        assert b["timeout"] == 45
+        assert b["timeout"] == 60
         assert b["market"] == MARKET_5090
         assert b["autostart"] is True
         assert b["job_definition"]["ops"][0]["args"]["image"] == "docker.io/nosana/comfyui:2.0.11"
@@ -361,7 +366,7 @@ def test_dry_run_down_lists_stops_without_stopping(api, tmp_path):
 # up -> status -> down
 # --------------------------------------------------------------------------- #
 def test_up_status_down(api, tmp_path):
-    r = run(["up", "--count", "2", "--timeout-min", "45", "--wait-min", "1",
+    r = run(["up", "--count", "2", "--timeout-min", "60", "--wait-min", "1",
              "--poll-seconds", "0.05"], api, tmp_path)
     assert r.returncode == 0, r.stdout + r.stderr
     ids = ids_in(r.stdout)
@@ -373,7 +378,7 @@ def test_up_status_down(api, tmp_path):
     for body in api.created:
         assert body["strategy"] == "SIMPLE"
         assert body["replicas"] == 1
-        assert body["timeout"] == 45
+        assert body["timeout"] == 60
         assert body["market"] == MARKET_5090
         assert body["name"].startswith("shotfarm-")
 
@@ -697,3 +702,20 @@ def test_a_market_with_no_price_anywhere_is_refused(fake, tmp_path):
     assert r.returncode == 2, r.stdout + r.stderr
     assert "no USD price" in r.stdout
     assert srv.created == []
+
+
+def test_timeout_below_the_credit_minimum_is_refused(api, tmp_path):
+    r = run(["up", "--count", "1", "--timeout-min", "30", "--dry-run"], api, tmp_path)
+    assert r.returncode == 2
+    assert "at least 3000 s" in r.stdout + r.stderr
+    assert api.created == []
+
+
+def test_up_gives_up_fast_on_nosana_job_errors_and_stops(fake, tmp_path):
+    msg = "Credit-paid jobs must have a timeout of at least 3000 seconds; 1800 was requested."
+    srv = fake(never_ready=True, job_errors=[msg, msg])
+    r = run(["up", "--count", "1", "--timeout-min", "60", "--wait-min", "5",
+             "--poll-seconds", "0.05"], srv, tmp_path, timeout=30)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "failed on Nosana" in r.stdout and "3000 seconds" in r.stdout
+    assert len(srv.stop_calls) == 1

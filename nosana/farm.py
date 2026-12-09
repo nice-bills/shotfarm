@@ -140,6 +140,13 @@ class Api:
                 break
         return out
 
+    def errors(self, deployment_id: str) -> list[str]:
+        """Messages of the deployment's *_ERROR events (newest first)."""
+        payload = self.request("GET", f"/deployments/{deployment_id}/events")
+        events = payload.get("events", []) if isinstance(payload, dict) else payload or []
+        return [str(ev.get("message", "")) for ev in events
+                if isinstance(ev, dict) and str(ev.get("type", "")).endswith("_ERROR")]
+
     def get(self, deployment_id: str) -> dict:
         return self.request("GET", f"/deployments/{deployment_id}")
 
@@ -317,6 +324,9 @@ def plan_up(count: int, start_index: int, prefix: str, run_id: str, market: dict
 NETWORK_FEE = 0.10
 # Market timeout limit from 10 Dec 2026 (longer jobs fail with JobTimeoutTooLarge).
 MAX_TIMEOUT_MIN = 12 * 60
+# Credit-paid jobs need a timeout of at least 3000 s; shorter ones never get a
+# node and only log JOB_LIST_ERROR events (seen on our first run, 9 Dec 2026).
+MIN_TIMEOUT_MIN = 50
 
 
 def estimate_usd(count: int, timeout_min: int, usd_per_hour: float | None) -> float | None:
@@ -371,8 +381,9 @@ def print_ids(ids: list[str]) -> None:
 # up
 # --------------------------------------------------------------------------- #
 def cmd_up(a) -> int:
-    if not 1 <= a.timeout_min <= MAX_TIMEOUT_MIN:
-        log(f"refusing: --timeout-min must be 1..{MAX_TIMEOUT_MIN} (Nosana market limit)")
+    if not MIN_TIMEOUT_MIN <= a.timeout_min <= MAX_TIMEOUT_MIN:
+        log(f"refusing: --timeout-min must be {MIN_TIMEOUT_MIN}..{MAX_TIMEOUT_MIN} "
+            "(Nosana: credit-paid jobs need at least 3000 s; markets allow at most 12 h)")
         return 2
     offline = a.dry_run or a.offline
     prefix = a.prefix or DEFAULT_PREFIX
@@ -509,6 +520,7 @@ def _up_create_and_wait(a, api: Api, state: dict, run_id: str, prefix: str, mark
 
     deadline = time.monotonic() + a.wait_min * 60
     healthy: list[dict] = []
+    failed: list[dict] = []
     pending = list(entries)
     while True:
         still = []
@@ -529,6 +541,17 @@ def _up_create_and_wait(a, api: Api, state: dict, run_id: str, prefix: str, mark
             if is_healthy(dep):
                 healthy.append(e)
                 log(f"healthy {e['id']}  {e['url']}")
+                continue
+            try:
+                errs = api.errors(e["id"]) if not dep.get("active_jobs") else []
+            except ApiError:
+                errs = []
+            if len(errs) >= 2:
+                # Nosana keeps retrying a job it can't schedule. Give up after two
+                # identical errors instead of waiting out --wait-min.
+                e["last_error"] = errs[0][:200]
+                log(f"giving up on {e['id']}: {errs[0][:200]}")
+                failed.append(e)
             else:
                 still.append(e)
         pending = still
@@ -545,6 +568,12 @@ def _up_create_and_wait(a, api: Api, state: dict, run_id: str, prefix: str, mark
                  for e in entries])
     log(f"wrote {a.farm} with {len(healthy)} endpoint(s)")
 
+    if failed:
+        log(f"{len(failed)} deployment(s) failed on Nosana and are being stopped now:")
+        for e in failed:
+            log(f"  {e['id']}: {e['last_error']}")
+        print_ids([e["id"] for e in failed])
+        return 2
     if pending:
         log(f"{len(pending)} deployment(s) did not come online within {a.wait_min:g} min.")
         for e in pending:
