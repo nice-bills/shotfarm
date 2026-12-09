@@ -127,3 +127,24 @@ def test_render_refuses_a_quote_over_max_usd(tmp_path, mexc_url):
     finally:
         for n in nodes:
             n.close()
+
+
+# -------------------------------------------------------------------- check
+def test_check_flags_missing_method_nodes_and_saves_object_info(tmp_path, capsys):
+    node = MockNode()
+    try:
+        farm = _farm(tmp_path, [node])
+        with pytest.raises(SystemExit) as e:
+            cli.main(["check", "--farm", str(farm), "--save", str(tmp_path / "nodes")])
+        assert e.value.code == 1
+        out = capsys.readouterr().out
+        assert "MiniMaxH3AddGuide" in out and "0/1 nodes healthy" in out
+        saved = list((tmp_path / "nodes").glob("object_info-*.json"))
+        assert len(saved) == 1 and "TextEncode" in json.loads(saved[0].read_text())
+
+        # farm.yaml can name the nodes it needs; then a node that has them passes.
+        farm = _farm(tmp_path, [node], templates={}, required_nodes=["TextEncode"])
+        cli.main(["check", "--farm", str(farm)])
+        assert "1/1 nodes healthy" in capsys.readouterr().out
+    finally:
+        node.close()

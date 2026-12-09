@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -105,19 +106,39 @@ def _check_cap(budget: Budget | None, priced: dict, strategy: str, gpus: int) ->
                  f"${budget.max_usd:.2f}: raise the cap or render fewer shots")
 
 
+# Nodes the draft-then-parallel method needs even before real workflows are exported.
+# farm.yaml `required_nodes` replaces this list.
+METHOD_NODES = ["MiniMaxH3ImageToVideo", "MiniMaxH3AddGuide"]
+
+
 def cmd_check(a):
     cfg = _farm(a.farm)
     # Catch a node image without the nodes our workflows need before paying for a run.
     needed = {n["class_type"] for p in cfg.get("templates", {}).values() if Path(p).exists()
               for n in load_template(p).values() if "class_type" in n}
+    needed |= set(cfg.get("required_nodes", METHOD_NODES))
     ok = 0
     for ep in cfg["endpoints"]:
         c = ComfyClient(ep, timeout=10)
-        h = c.healthy()
-        missing = c.missing_nodes(needed) if h else set()
+        # A Nosana node reports "online" while it still downloads models and its
+        # proxy answers 503, so wait for ComfyUI itself.
+        deadline = time.monotonic() + a.wait_min * 60
+        while not (h := c.healthy()) and time.monotonic() < deadline:
+            time.sleep(10)
+        missing = set()
+        if h:
+            info = json.loads(c._get("/object_info"))
+            missing = needed - info.keys()
+            if a.save:
+                out = Path(a.save)
+                out.mkdir(parents=True, exist_ok=True)
+                host = ep.split("//", 1)[-1].split(".", 1)[0].split(":", 1)[0]
+                (out / f"object_info-{host}.json").write_text(json.dumps(info, indent=1))
+                (out / f"system_stats-{host}.json").write_bytes(c._get("/system_stats"))
         ok += h and not missing
         print(f"{'UP  ' if h else 'DOWN'} {ep}" + (f"  missing nodes: {sorted(missing)}" if missing else ""))
     print(f"{ok}/{len(cfg['endpoints'])} nodes healthy")
+    return 0 if ok == len(cfg["endpoints"]) else 1
 
 
 def cmd_render(a):
@@ -198,6 +219,10 @@ def main(argv=None):
     sub = p.add_subparsers(required=True)
 
     c = sub.add_parser("check", help="ping every node in the farm", parents=[farm])
+    c.add_argument("--wait-min", type=float, default=0,
+                   help="keep retrying a node that is still starting for this many minutes")
+    c.add_argument("--save", metavar="DIR",
+                   help="save each node's /object_info and /system_stats here")
     c.set_defaults(fn=cmd_check)
 
     r = sub.add_parser("render", help="render a storyboard", parents=[farm, store, ticker])
@@ -239,9 +264,11 @@ def main(argv=None):
 
     a = p.parse_args(argv)
     try:
-        a.fn(a)
+        rc = a.fn(a)
     except RuntimeError as e:  # a failed run, not a bug: say what happened, drop the traceback
         sys.exit(str(e))
+    if a.fn is cmd_check and rc:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":
