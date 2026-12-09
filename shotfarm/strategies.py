@@ -31,6 +31,7 @@ from .budget import Budget
 from .cache import Cache
 from .comfy import ComfyClient
 from .graph import template_hash
+from .quote import NOSANA_NETWORK_FEE
 from .scheduler import Job, RunResult, run_pool
 from .storyboard import Segment, Storyboard, frames_for
 from .store import Store
@@ -106,6 +107,19 @@ _RECIPE_VALUES = ("PROMPT", "SEED", "SECONDS", "FRAMES", "WIDTH", "HEIGHT", "DRA
 _ROLES = ("FIRST_FRAME", "LAST_FRAME", "GUIDE_CLIP")
 
 
+def check_guide_clip(path: str | Path, fps: int = 24) -> None:
+    """A guide is exactly GUIDE_FRAMES of video plus its sound, or the guided shot is wrong.
+
+    AddGuide reads the clip's frames and audio separately; a 23-frame clip (a seconds-based
+    cut of 0.9 s rounds up) or one without sound shifts every anchor after it, silently.
+    """
+    frames = media.frame_count(path, fps)
+    if frames != GUIDE_FRAMES:
+        raise ValueError(f"guide clip {path} has {frames} video frames, not {GUIDE_FRAMES}")
+    if not media.has_audio(path):
+        raise ValueError(f"guide clip {path} has no audio stream: the guided shot would lose its sound")
+
+
 class Renderer:
     """Turns one unit of work into one ComfyUI job on a given endpoint, through the cache."""
 
@@ -166,6 +180,7 @@ class Renderer:
         if seg.last_frame and template in ("fl2v", "final", "draft_pinned"):
             uploads["LAST_FRAME"] = seg.last_frame
         if seg.guide_clip and template == "final":
+            check_guide_clip(seg.guide_clip, self.sb.fps)  # before it costs a paid upload + sampling pass
             uploads["GUIDE_CLIP"] = seg.guide_clip
         roles = [k for k in _ROLES if k in uploads]
         keys = keys or {}
@@ -332,7 +347,7 @@ def _final_pass(r: Renderer, endpoints: list[str], drafts: list[tuple[str, Path]
             fk, fp = frame_node("frame", 0, r.dir / "anchors" / "0_first.png")
             seg.first_frame, seg.guide_clip, keys[0] = str(fp), None, {"FIRST_FRAME": fk}
         else:
-            seg.frames, kept = base + 17, base - 5
+            seg.frames, kept = final_frames(base), base - 5
             gk, gp = guide_node(t, seg.index)
             seg.first_frame, seg.guide_clip, keys[seg.index] = None, str(gp), {"GUIDE_CLIP": gk}
         t += kept
@@ -378,8 +393,9 @@ def finish(result: dict, workdir: Path, name: str, usd_per_gpu_hour: float, cros
         "film_seconds": round(media.duration(film), 2),
         "wall_seconds": round(total, 1),
         "stages": {k: round(v, 1) for k, v in result["stages"].items()},
-        # Nodes bill from cold start, so more GPUs cost more than their render time.
-        "est_cost_usd": round((total + cold_start_seconds) / 3600 * result["gpus"] * usd_per_gpu_hour, 4),
+        # Nodes bill from cold start, and Nosana adds a 10% network fee on top of the job price.
+        "est_cost_usd": round((total + cold_start_seconds) / 3600 * result["gpus"] * usd_per_gpu_hour
+                              * (1 + NOSANA_NETWORK_FEE), 4),
         "seams": media.seam_report(result["clips"]),
         "timeline": result.get("timeline", []),
     }

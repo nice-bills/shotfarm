@@ -20,6 +20,26 @@ class ComfyError(RuntimeError):
     pass
 
 
+class ComfyFatal(ComfyError):
+    """The node understood the job and refused or failed it.
+
+    A rejected graph (HTTP 400 with node_errors) and a node that raised during execution
+    fail the same way on every node, so the scheduler must not retry either: another node
+    would spend another full sampling pass to reach the same error.
+    """
+
+
+def _execution_error_text(status: dict) -> str:
+    """The node, type and message of a /history execution error, else the whole status."""
+    for m in status.get("messages") or []:
+        if isinstance(m, (list, tuple)) and len(m) > 1 and m[0] == "execution_error":
+            d = m[1] if isinstance(m[1], dict) else {}
+            where = (f"node {d.get('node_id')} ({d.get('node_type')})"
+                     if d.get("node_id") is not None else "the graph")
+            return f"{where}: {d.get('exception_message') or d}"
+    return json.dumps(status, sort_keys=True)[:2000]
+
+
 class ComfyClient:
     def __init__(self, base_url: str, timeout: float = 30.0):
         self.base = base_url.rstrip("/")
@@ -42,8 +62,12 @@ class ComfyClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
-            # ComfyUI explains a rejected workflow in the body (node_errors).
-            raise ComfyError(f"{path} returned {e.code}: {e.read()[:2000].decode(errors='replace')}") from e
+            # ComfyUI explains a rejected workflow in the body (node_errors). A 400 is the
+            # node refusing the graph itself, so every other node would refuse it too.
+            body = e.read()[:2000].decode(errors="replace")
+            if e.code == 400 and "node_errors" in body:
+                raise ComfyFatal(f"{path} rejected the workflow: {body}") from e
+            raise ComfyError(f"{path} returned {e.code}: {body}") from e
 
     # -- API -----------------------------------------------------------------
     def healthy(self) -> bool:
@@ -102,7 +126,8 @@ class ComfyClient:
                 entry = hist[prompt_id]
                 status = entry.get("status", {})
                 if status.get("status_str") == "error":
-                    raise ComfyError(f"prompt {prompt_id} failed: {status}")
+                    # The node ran the graph and raised; the same graph raises on every node.
+                    raise ComfyFatal(f"prompt {prompt_id} failed: {_execution_error_text(status)}")
                 if entry.get("outputs"):
                     return entry["outputs"]
             time.sleep(poll)
