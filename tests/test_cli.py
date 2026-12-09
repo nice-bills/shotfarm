@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
-from http.server import ThreadingHTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -146,5 +148,122 @@ def test_check_flags_missing_method_nodes_and_saves_object_info(tmp_path, capsys
         farm = _farm(tmp_path, [node], templates={}, required_nodes=["TextEncode"])
         cli.main(["check", "--farm", str(farm)])
         assert "1/1 nodes healthy" in capsys.readouterr().out
+    finally:
+        node.close()
+
+
+def _farm_endpoints(tmp_path: Path, endpoints: list[str], **extra) -> Path:
+    """A farm.yaml with an arbitrary endpoint list (dead URLs included)."""
+    cfg = {"endpoints": endpoints, "model": "h3", "required_nodes": ["TextEncode"],
+           "usd_per_gpu_hour": 0.48, "cold_start_seconds": 240, **extra}
+    p = tmp_path / "farm.yaml"
+    p.write_text(yaml.safe_dump(cfg))
+    return p
+
+
+def _closed_port_url() -> str:
+    """A localhost URL nothing listens on: connection refused, fast."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return f"http://127.0.0.1:{port}"
+
+
+def test_check_one_healthy_and_one_dead_node_finishes_in_about_one_wait(tmp_path, capsys):
+    """A dead URL is one DOWN node, not an N-fold longer wait or a traceback."""
+    node = MockNode()
+    try:
+        farm = _farm_endpoints(tmp_path, [node.url, _closed_port_url()], templates={})
+        started = time.monotonic()
+        with pytest.raises(SystemExit) as e:
+            cli.main(["check", "--farm", str(farm), "--wait-min", "0.05"])
+        elapsed = time.monotonic() - started
+        out = capsys.readouterr().out
+        assert e.value.code == 1
+        assert "1/2 nodes healthy" in out
+        assert "DOWN http://127.0.0.1:" in out and node.url in out
+        assert elapsed < 30, f"check took {elapsed:.1f}s, far past one --wait-min"
+    finally:
+        node.close()
+
+
+def test_check_polls_every_pending_node_against_one_shared_deadline(tmp_path, capsys):
+    """Two dead nodes: the old per-node deadline waited 2 x wait-min, not 2x the cost."""
+    farm = _farm_endpoints(tmp_path, [_closed_port_url(), _closed_port_url()], templates={})
+    started = time.monotonic()
+    with pytest.raises(SystemExit) as e:
+        cli.main(["check", "--farm", str(farm), "--wait-min", "0.1"])
+    elapsed = time.monotonic() - started
+    assert e.value.code == 1
+    assert "0/2 nodes healthy" in capsys.readouterr().out
+    assert elapsed < 9.5, f"check took {elapsed:.1f}s for a 6s deadline: deadlines are per node"
+
+
+def test_check_reports_a_node_that_answers_health_but_not_object_info(tmp_path, capsys):
+    """A node whose /object_info fails is DOWN, not a traceback out of check."""
+    class Broken:
+        def __init__(self):
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def do_GET(self):
+                    body = b'{"broken": "object_info"}'
+                    if self.path.startswith("/system_stats"):
+                        body = b'{"ok": true}'
+                        self.send_response(200)
+                    else:
+                        self.send_response(500)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+            self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+        def close(self):
+            self.server.shutdown()
+            self.server.server_close()
+
+    node = Broken()
+    try:
+        farm = _farm_endpoints(tmp_path, [node.url], templates={})
+        with pytest.raises(SystemExit) as e:
+            cli.main(["check", "--farm", str(farm)])
+        out = capsys.readouterr().out
+        assert e.value.code == 1
+        assert "0/1 nodes healthy" in out
+        assert "/object_info failed" in out and "Traceback" not in out
+    finally:
+        node.close()
+
+
+def test_check_fails_when_a_template_path_is_missing(tmp_path, capsys):
+    """render would die on the first job; check must catch it before the GPUs are paid for."""
+    node = MockNode()
+    try:
+        farm = _farm(tmp_path, [node], required_nodes=["TextEncode"],
+                     templates={"final": str(tmp_path / "workflows" / "nope.json")})
+        with pytest.raises(SystemExit) as e:
+            cli.main(["check", "--farm", str(farm)])
+        out = capsys.readouterr().out
+        assert e.value.code == 1
+        assert "missing template 'final'" in out and "nope.json" in out
+        assert "1/1 nodes healthy" in out, "the node itself is fine"
+        assert "render will fail" in out
+    finally:
+        node.close()
+
+
+def test_check_warns_when_no_templates_are_configured(tmp_path, capsys):
+    node = MockNode()
+    try:
+        farm = _farm(tmp_path, [node], required_nodes=["TextEncode"], templates={})
+        cli.main(["check", "--farm", str(farm)])
+        out = capsys.readouterr().out
+        assert "no templates configured: render will fail" in out
+        assert "1/1 nodes healthy" in out
     finally:
         node.close()

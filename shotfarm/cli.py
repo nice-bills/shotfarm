@@ -110,35 +110,104 @@ def _check_cap(budget: Budget | None, priced: dict, strategy: str, gpus: int) ->
 # farm.yaml `required_nodes` replaces this list.
 METHOD_NODES = ["MiniMaxH3ImageToVideo", "MiniMaxH3AddGuide"]
 
+#: /system_stats is a tiny reply: a proxy that stalls is DOWN, not slow.
+CHECK_HEALTH_TIMEOUT = 10.0
+#: /object_info is several MB of JSON on a loaded node; give it time.
+CHECK_INFO_TIMEOUT = 60.0
+CHECK_POLL_SECONDS = 10.0
+
+
+def _template_nodes(templates: dict) -> tuple[set[str], list[str]]:
+    """Node class_types the templates use, and every template path that is broken.
+
+    A path in farm.yaml that is not there is a *check failure*, not a warning:
+    render would die on its first job, after the GPUs were already paid for.
+    """
+    needed: set[str] = set()
+    problems: list[str] = []
+    for name, path in (templates or {}).items():
+        p = Path(str(path))
+        if not p.is_file():
+            problems.append(f"missing template {name!r}: {path}")
+            continue
+        try:
+            needed |= {n["class_type"] for n in load_template(str(p)).values() if "class_type" in n}
+        except (ValueError, KeyError, OSError) as e:
+            problems.append(f"unreadable template {name!r}: {path} ({e})")
+    return needed, problems
+
+
+def _probe(ep: str, needed: set[str], save: str | None) -> tuple[bool, set[str], str]:
+    """Ask one node what it is and what it has.
+
+    Returns (up, missing_nodes, why_down). An empty ``why_down`` with ``up`` false
+    means "still starting": the node is polled again next round.
+    """
+    probe = ComfyClient(ep, timeout=CHECK_HEALTH_TIMEOUT)
+    # A Nosana node reports "online" while it still downloads models and its
+    # proxy answers 503, so wait for ComfyUI itself.
+    if not probe.healthy():
+        return False, set(), ""
+    client = ComfyClient(ep, timeout=CHECK_INFO_TIMEOUT)
+    try:
+        info = json.loads(client._get("/object_info"))
+    except Exception as e:  # a node that cannot list its nodes is DOWN, not a traceback
+        return False, set(), f"/object_info failed: {e}"
+    missing = needed - info.keys()
+    if save:
+        out = Path(save)
+        out.mkdir(parents=True, exist_ok=True)
+        host = ep.split("//", 1)[-1].split(".", 1)[0].split(":", 1)[0]
+        (out / f"object_info-{host}.json").write_text(json.dumps(info, indent=1))
+        try:
+            (out / f"system_stats-{host}.json").write_bytes(client._get("/system_stats"))
+        except Exception as e:
+            return False, missing, f"/system_stats failed: {e}"
+    return True, missing, ""
+
 
 def cmd_check(a):
     cfg = _farm(a.farm)
+    templates = cfg.get("templates") or {}
+    warnings = [] if templates else ["no templates configured: render will fail"]
+    needed, problems = _template_nodes(templates)
     # Catch a node image without the nodes our workflows need before paying for a run.
-    needed = {n["class_type"] for p in cfg.get("templates", {}).values() if Path(p).exists()
-              for n in load_template(p).values() if "class_type" in n}
     needed |= set(cfg.get("required_nodes", METHOD_NODES))
+
+    endpoints = list(cfg["endpoints"])
+    # One deadline for the whole farm: N slow nodes must not mean N x --wait-min.
+    deadline = time.monotonic() + a.wait_min * 60
+    results: dict[str, tuple[bool, set[str], str]] = {}
+    pending = list(endpoints)
+    while True:
+        for ep in list(pending):
+            up, missing, why = _probe(ep, needed, a.save)
+            if up or why:
+                results[ep] = (up, missing, why)
+                pending.remove(ep)
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(min(CHECK_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+
+    for w in warnings:
+        print(w)
+    for p in problems:
+        print(f"problem: {p}")
     ok = 0
-    for ep in cfg["endpoints"]:
-        c = ComfyClient(ep, timeout=10)
-        # A Nosana node reports "online" while it still downloads models and its
-        # proxy answers 503, so wait for ComfyUI itself.
-        deadline = time.monotonic() + a.wait_min * 60
-        while not (h := c.healthy()) and time.monotonic() < deadline:
-            time.sleep(10)
-        missing = set()
-        if h:
-            info = json.loads(c._get("/object_info"))
-            missing = needed - info.keys()
-            if a.save:
-                out = Path(a.save)
-                out.mkdir(parents=True, exist_ok=True)
-                host = ep.split("//", 1)[-1].split(".", 1)[0].split(":", 1)[0]
-                (out / f"object_info-{host}.json").write_text(json.dumps(info, indent=1))
-                (out / f"system_stats-{host}.json").write_bytes(c._get("/system_stats"))
-        ok += h and not missing
-        print(f"{'UP  ' if h else 'DOWN'} {ep}" + (f"  missing nodes: {sorted(missing)}" if missing else ""))
-    print(f"{ok}/{len(cfg['endpoints'])} nodes healthy")
-    return 0 if ok == len(cfg["endpoints"]) else 1
+    for ep in endpoints:
+        up, missing, why = results.get(
+            ep, (False, set(), f"still not answering after {a.wait_min:g} min"))
+        ok += up and not missing
+        line = f"{'UP  ' if up else 'DOWN'} {ep}"
+        if missing:
+            line += f"  missing nodes: {sorted(missing)}"
+        if why and not missing:
+            line += f"  {why}"
+        print(line)
+    print(f"{ok}/{len(endpoints)} nodes healthy")
+    if problems:
+        print(f"{len(problems)} template path(s) broken: render will fail until they are fixed")
+    return 1 if problems or ok != len(endpoints) else 0
 
 
 def cmd_render(a):
@@ -220,7 +289,8 @@ def main(argv=None):
 
     c = sub.add_parser("check", help="ping every node in the farm", parents=[farm])
     c.add_argument("--wait-min", type=float, default=0,
-                   help="keep retrying a node that is still starting for this many minutes")
+                   help="retry nodes that are still starting for this many minutes in total "
+                        "(one shared deadline for the whole farm, not per node)")
     c.add_argument("--save", metavar="DIR",
                    help="save each node's /object_info and /system_stats here")
     c.set_defaults(fn=cmd_check)
