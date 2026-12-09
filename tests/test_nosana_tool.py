@@ -11,6 +11,7 @@ polling loops are exercised without real waiting.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 FARM = ROOT / "nosana" / "farm.py"
+FIXTURES = ROOT / "tests" / "fixtures"
 KEY = "nosana_test_key_do_not_print"
 MARKET_5090 = "6Xt8hgVLLL2PSHC9NtJP8E8oTdA5ZJc95hZEnHcdqKqb"
 JOB = {
@@ -51,13 +53,21 @@ class FakeNosana:
     created, the reply is not JSON), ``get_error`` (every GET of one deployment
     fails), ``never_ready`` (stays STARTING), ``price_missing`` (the market list
     has no USD price) and ``stop_error`` (every stop is refused).
+
+    Per-deployment failure, for the partial-failure tests: ``fail_suffixes``
+    keeps any deployment whose name ends with one of them STARTING, and its
+    ``/events`` returns ``fail_errors`` (default: ``job_errors``).
+    ``events_payload`` serves a recorded reply (``tests/fixtures/``) as-is, and
+    ``active_jobs`` is what every deployment reports it is running.
     """
 
     def __init__(self, ready_after: float = 0.03, stop_after: float = 0.03, *,
                  create_delay: float = 0.0, create_response: str = "json",
                  get_error: bool = False, never_ready: bool = False,
                  price_missing: bool = False, stop_error: bool = False,
-                 job_errors: list[str] | None = None):
+                 job_errors: list[str] | None = None,
+                 fail_suffixes: tuple[str, ...] = (), fail_errors: list[str] | None = None,
+                 events_payload: dict | None = None, active_jobs: int = 0):
         self.ready_after = ready_after
         self.stop_after = stop_after
         self.create_delay = create_delay
@@ -67,6 +77,10 @@ class FakeNosana:
         self.price_missing = price_missing
         self.stop_error = stop_error
         self.job_errors = job_errors or []
+        self.fail_suffixes = tuple(fail_suffixes)
+        self.fail_errors = fail_errors
+        self.events_payload = events_payload
+        self.active_jobs = active_jobs
         self.deployments: dict[str, dict] = {}
         self.created: list[dict] = []
         self.calls: list[tuple[str, str]] = []
@@ -124,8 +138,16 @@ class FakeNosana:
                 if path == "/deployments":
                     return self._send(200, fake.listing(self.path))
                 if path.startswith("/deployments/") and path.endswith("/events"):
+                    if fake.events_payload is not None:
+                        return self._send(200, fake.events_payload)
+                    did = path.split("/")[2]
                     return self._send(200, {"events": [
-                        {"type": "JOB_LIST_ERROR", "message": m} for m in fake.job_errors]})
+                        {"category": "Deployment", "deploymentId": did,
+                         "type": "JOB_LIST_ERROR", "message": m,
+                         "created_at": "2026-12-09T20:48:00.743Z", "tx": ""}
+                        for m in fake.errors_for(did)],
+                        "pagination": {"cursor_next": None, "cursor_prev": None,
+                                       "total_items": len(fake.errors_for(did))}})
                 if path.startswith("/deployments/"):
                     if fake.get_error:
                         return self._send(500, {"error": "internal"})
@@ -236,14 +258,27 @@ class FakeNosana:
             dep["status"] = "STOPPED"
             dep["endpoints"][0]["online"] = False
         elif (dep["status"] == "STARTING" and not self.never_ready
+              and not self.failing(dep)
               and time.monotonic() >= (dep["_ready_at"] or 0)):
             dep["status"] = "RUNNING"
             dep["endpoints"][0]["url"] = f"https://{did}.node.test"
             dep["endpoints"][0]["online"] = True
         return self._public(dep)
 
+    def failing(self, dep) -> bool:
+        """True when this deployment is meant to stay unhealthy."""
+        return any(str(dep.get("name") or "").endswith(s) for s in self.fail_suffixes)
+
+    def errors_for(self, did) -> list[str]:
+        dep = self.deployments.get(did)
+        if self.fail_errors is not None and dep and self.failing(dep):
+            return list(self.fail_errors)
+        return list(self.job_errors)
+
     def _public(self, dep):
-        return {k: v for k, v in dep.items() if not k.startswith("_")}
+        out = {k: v for k, v in dep.items() if not k.startswith("_")}
+        out["active_jobs"] = self.active_jobs
+        return out
 
     def listing(self, raw_path):
         want = re.search(r"search=([^&]*)", raw_path)
@@ -288,6 +323,19 @@ def fake():
 @pytest.fixture
 def api(fake):
     return fake()
+
+
+@pytest.fixture(scope="module")
+def farm_module():
+    """nosana/farm.py as a module, for the unit tests that do not need a process."""
+    spec = importlib.util.spec_from_file_location("shotfarm_farm_under_test", FARM)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def real_events_payload() -> dict:
+    return json.loads((FIXTURES / "nosana_events.json").read_text())
 
 
 def command(args, api, tmp_path, key=KEY):
@@ -727,3 +775,104 @@ def test_image_override_replaces_only_the_container_image(api, tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert img in r.stdout and "nosana/comfyui:2.0.11" not in r.stdout
     assert "minimax_h3_fl2v_turbo_8step" in r.stdout  # models untouched
+
+
+def test_image_override_accepts_a_digest_reference(api, tmp_path):
+    """Deploying by digest is the only reproducible choice: the tag can move."""
+    img = ("ghcr.io/nice-bills/shotfarm-comfyui@sha256:"
+           "96d51541a6b8ead6803c8a7db93608c011ee6c2b9ac1224b85c17fdf739691db")
+    r = run(["up", "--count", "1", "--image", img, "--dry-run"], api, tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    bodies = [json.loads(m) for m in re.findall(r"^\{\n.*?^\}", r.stdout, re.S | re.M)]
+    assert len(bodies) == 1, r.stdout
+    assert bodies[0]["job_definition"]["ops"][0]["args"]["image"] == img
+    assert "nosana/comfyui:2.0.11" not in r.stdout
+
+
+# --------------------------------------------------------------------------- #
+# the give-up rule needs the same message twice (round-2 finding 5)
+# --------------------------------------------------------------------------- #
+def test_api_errors_parses_the_real_reply(fake, farm_module):
+    """Parsed against the events a real deployment returned, not a guess."""
+    srv = fake(events_payload=real_events_payload())
+    did = srv.make("shotfarm-20261209t2048-real0-1")
+    messages = farm_module.Api(srv.base, KEY).errors(did)
+
+    assert len(messages) == 4, messages
+    assert len(set(messages)) == 1, messages
+    assert messages[0].startswith("Error Failed to list job batch")
+    assert "3000 seconds" in messages[0]
+    # The rule: the same text at least twice, and it is the text that is reported.
+    assert farm_module.repeated_error(messages) == messages[0]
+
+
+def test_repeated_error_ignores_different_messages(farm_module):
+    assert farm_module.repeated_error([]) is None
+    assert farm_module.repeated_error(["a", "b"]) is None
+    assert farm_module.repeated_error(["", ""]) is None
+    assert farm_module.repeated_error(["a", "b", "b"]) == "b"
+    assert farm_module.repeated_error(["b", "a", "b", "a"]) == "b"  # newest repeat first
+
+
+def test_two_different_errors_do_not_abandon_the_run(fake, tmp_path):
+    srv = fake(never_ready=True, job_errors=["node is joining", "no job slot right now"])
+    r = run(["up", "--count", "1", "--timeout-min", "60", "--wait-min", "0.05",
+             "--poll-seconds", "0.02"], srv, tmp_path, timeout=30)
+
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "did not come online" in r.stdout
+    assert "failed on Nosana" not in r.stdout
+    assert len(srv.stop_calls) == 1
+
+
+def test_error_check_is_skipped_while_a_job_is_active(fake, tmp_path):
+    """Active jobs mean the GPU is working: old errors are not a reason to stop."""
+    msg = "Credit-paid jobs must have a timeout of at least 3000 seconds; 1800 was requested."
+    srv = fake(never_ready=True, job_errors=[msg, msg], active_jobs=1)
+    r = run(["up", "--count", "1", "--timeout-min", "60", "--wait-min", "0.05",
+             "--poll-seconds", "0.02"], srv, tmp_path, timeout=30)
+
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "did not come online" in r.stdout
+    assert "failed on Nosana" not in r.stdout and "giving up" not in r.stdout
+    assert len(srv.stop_calls) == 1
+
+
+# --------------------------------------------------------------------------- #
+# a partially failed run stops everything unless --keep-partial (finding 4)
+# --------------------------------------------------------------------------- #
+PARTIAL_MSG = "Error Failed to list job batch: no node has a free GPU slot."
+
+
+def test_partial_failure_stops_every_deployment_from_the_run(fake, tmp_path):
+    """One healthy, one broken: the default loses the run rather than bill for it."""
+    srv = fake(fail_suffixes=("-2",), fail_errors=[PARTIAL_MSG, PARTIAL_MSG])
+    r = run(["up", "--count", "2", "--wait-min", "1", "--poll-seconds", "0.02"],
+            srv, tmp_path)
+
+    assert r.returncode == 2, r.stdout + r.stderr
+    ids = ids_in(r.stdout)
+    assert len(ids) == 2
+    assert "healthy" in r.stdout, "the second deployment did come online"
+    assert "still billing" not in r.stdout
+    assert "pass --keep-partial" in r.stdout
+    assert wait_for(lambda: all_stopped(srv, ids)), [srv.get(i) for i in ids]
+    assert sorted(srv.stop_calls) == sorted(ids)
+    # No dead endpoint is left in farm.yaml either.
+    assert yaml.safe_load((tmp_path / "farm.yaml").read_text())["endpoints"] == []
+
+
+def test_keep_partial_leaves_the_healthy_deployment_billing_and_says_so(fake, tmp_path):
+    srv = fake(fail_suffixes=("-2",), fail_errors=[PARTIAL_MSG, PARTIAL_MSG])
+    r = run(["up", "--count", "2", "--wait-min", "1", "--poll-seconds", "0.02",
+             "--keep-partial"], srv, tmp_path)
+
+    assert r.returncode == 2, r.stdout + r.stderr
+    ids = ids_in(r.stdout)
+    assert len(ids) == 2
+    assert "1 healthy deployment(s) are still billing; run `down` when done" in r.stdout
+    assert len(srv.stop_calls) == 1, srv.stop_calls
+    kept = [i for i in ids if i not in srv.stop_calls]
+    assert len(kept) == 1 and srv.get(kept[0])["status"] == "RUNNING"
+    farm = yaml.safe_load((tmp_path / "farm.yaml").read_text())
+    assert farm["endpoints"] == [f"https://{kept[0]}.node.test"]

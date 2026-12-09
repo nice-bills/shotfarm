@@ -14,8 +14,10 @@ are ``STOPPED``/``ARCHIVED``. It is safe to run twice.
 
 ``up`` merges its endpoint list into ``farm.yaml`` and leaves every other key
 (``templates``, ``model``, ``usd_per_gpu_hour``, ...) exactly as it was. A run
-that fails, is interrupted or leaves a deployment pending stops what it
-created: ``up`` never leaves a GPU billing and hopes someone notices.
+that fails, is interrupted or leaves a deployment pending stops **everything**
+it created, healthy deployments included: a half-broken run is not worth the
+credits, and losing a run is better than leaving GPUs billing. ``--keep-partial``
+keeps the healthy half instead, and says so on screen.
 
 ``--dry-run`` prints the exact HTTP method, URL and JSON body that would be
 sent, and makes no network calls at all.
@@ -36,6 +38,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -141,7 +144,13 @@ class Api:
         return out
 
     def errors(self, deployment_id: str) -> list[str]:
-        """Messages of the deployment's *_ERROR events (newest first)."""
+        """Messages of the deployment's *_ERROR events (as the API returns them).
+
+        The real reply (``tests/fixtures/nosana_events.json``) is
+        ``{"events": [{category, deploymentId, type, message, created_at, tx}],
+        "pagination": {...}}``, newest first, and repeats the same message once
+        per retry. Order is kept so a caller can pick the newest message.
+        """
         payload = self.request("GET", f"/deployments/{deployment_id}/events")
         events = payload.get("events", []) if isinstance(payload, dict) else payload or []
         return [str(ev.get("message", "")) for ev in events
@@ -366,6 +375,22 @@ def is_healthy(dep: dict) -> bool:
     )
 
 
+def repeated_error(messages: list[str]) -> str | None:
+    """The newest message that appears at least twice, or None.
+
+    Nosana retries a job it cannot schedule and logs the same error each time.
+    Two *different* errors are not a reason to give up: they can be a node
+    joining late, and stopping a run that was about to start costs a cold start.
+    The same message twice is the API saying the same thing again, so it will
+    not change by waiting.
+    """
+    counts = Counter(m for m in messages if m)
+    for message in messages:
+        if message and counts[message] >= 2:
+            return message
+    return None
+
+
 def is_ours(dep: dict, prefix: str) -> bool:
     name = str(dep.get("name") or "")
     return name == prefix or name.startswith(prefix + "-")
@@ -557,14 +582,17 @@ def _up_create_and_wait(a, api: Api, state: dict, run_id: str, prefix: str, mark
                 log(f"healthy {e['id']}  {e['url']}")
                 continue
             try:
+                # A deployment with a job running has nothing to give up on: the
+                # GPU is working, only the endpoint is not up yet.
                 errs = api.errors(e["id"]) if not dep.get("active_jobs") else []
             except ApiError:
                 errs = []
-            if len(errs) >= 2:
-                # Nosana keeps retrying a job it can't schedule. Give up after two
-                # identical errors instead of waiting out --wait-min.
-                e["last_error"] = errs[0][:200]
-                log(f"giving up on {e['id']}: {errs[0][:200]}")
+            repeated = repeated_error(errs)
+            if repeated:
+                # Nosana keeps retrying a job it can't schedule. Give up when the
+                # same error comes back twice instead of waiting out --wait-min.
+                e["last_error"] = repeated[:200]
+                log(f"giving up on {e['id']}: {repeated[:200]}")
                 failed.append(e)
             else:
                 still.append(e)
@@ -574,13 +602,24 @@ def _up_create_and_wait(a, api: Api, state: dict, run_id: str, prefix: str, mark
             break
         time.sleep(a.poll_seconds)
 
-    write_farm(a.farm, healthy, market, a.template, run_id)
-    keep.update(e["id"] for e in healthy)
+    # Money safety: a half-broken run is not worth the credits. Unless the
+    # operator asked for --keep-partial, everything this run created is stopped
+    # (healthy ones included) as soon as one deployment failed or stayed pending.
+    partial = bool(failed or pending)
+    kept = healthy if (a.keep_partial or not partial) else []
+    write_farm(a.farm, kept, market, a.template, run_id)
+    keep.update(e["id"] for e in kept)
     log("")
     log("status:")
     print_table([{"id": e["id"], "status": e["status"], "url": e["url"], "name": e["name"]}
                  for e in entries])
-    log(f"wrote {a.farm} with {len(healthy)} endpoint(s)")
+    log(f"wrote {a.farm} with {len(kept)} endpoint(s)")
+
+    if partial and kept:
+        log(f"{len(kept)} healthy deployment(s) are still billing; run `down` when done")
+    if partial and not a.keep_partial and healthy:
+        log(f"{len(healthy)} healthy deployment(s) are being stopped too: a run with any "
+            "failure is stopped in full (pass --keep-partial to keep them billing)")
 
     if failed:
         log(f"{len(failed)} deployment(s) failed on Nosana and are being stopped now:")
@@ -1021,8 +1060,8 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--template", default=DEFAULT_TEMPLATE,
                     help=f"Nosana template id to copy the job definition from (default {DEFAULT_TEMPLATE})")
     up.add_argument("--image", default=None,
-                    help="run this container image instead of the template's "
-                         "(e.g. ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2)")
+                    help="run this container image instead of the template's, by tag or "
+                         "digest (e.g. ghcr.io/nice-bills/shotfarm-comfyui@sha256:96d5...)")
     up.add_argument("--prefix", default=None, help=f"deployment name prefix (default {DEFAULT_PREFIX})")
     up.add_argument("--offline", action="store_true",
                     help="use nosana/h3-i2v-job.json instead of the live template")
@@ -1036,6 +1075,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run even if the cost is unknown or above --max-usd (deliberate)")
     up.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_SECONDS,
                     help=f"status polling interval (default {DEFAULT_POLL_SECONDS:g})")
+    up.add_argument("--keep-partial", action="store_true",
+                    help="if only some deployments come online, keep the healthy ones "
+                         "billing instead of stopping every deployment from this run")
     up.set_defaults(func=cmd_up)
 
     st = subcommand("status", "show recorded deployments and any orphaned ones")
