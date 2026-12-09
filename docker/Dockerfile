@@ -12,7 +12,10 @@ WORKDIR /comfyui
 RUN git fetch --depth 1 origin tag ${COMFYUI_VERSION} \
  && git checkout -f ${COMFYUI_VERSION} \
  && pip install --no-cache-dir --disable-pip-version-check --break-system-packages -r requirements.txt \
- && grep -q "class MiniMaxH3AddGuide" comfy_extras/nodes_minimax_h3.py
+ && grep -q "class MiniMaxH3AddGuide" comfy_extras/nodes_minimax_h3.py \
+ && rm -rf custom_nodes/ComfyUI-Manager
+# ComfyUI-Manager is dropped: ShotFarm never uses it, and at start-up it tries to
+# pip-install GitPython, which fails and only slows a billed node down.
 
 EXPOSE 8188
 CMD ["python", "main.py", "--listen", "0.0.0.0", "--port", "8188", "--enable-cors-header"]

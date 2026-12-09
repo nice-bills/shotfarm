@@ -8,7 +8,7 @@ permissions:
   packages: write
 env:
   IMAGE: ghcr.io/nice-bills/shotfarm-comfyui
-  TAG: 0.47.0-1
+  TAG: 0.47.0-2
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,10 +24,12 @@ jobs:
       - name: Smoke test (CPU start, every node loads, AddGuide registered)
         run: |
           docker run --rm "$IMAGE:$TAG" sh -c '
-            python main.py --cpu --quick-test-for-ci 2>&1 | tee /tmp/log
-            ! grep -q "IMPORT FAILED" /tmp/log
-            python -c "import sys; sys.path.insert(0,\".\"); import comfy_extras.nodes_minimax_h3 as m; assert hasattr(m, \"MiniMaxH3AddGuide\")"
-            python -c "import comfy.model_management" '
+            set -e
+            python main.py --cpu --quick-test-for-ci > /tmp/log 2>&1 || { cat /tmp/log; exit 1; }
+            cat /tmp/log
+            if grep -qiE "IMPORT FAILED|did not import|Cannot import" /tmp/log; then exit 1; fi
+            python -c "import sys, comfy.options; comfy.options.enable_args_parsing(); sys.argv = [\"main.py\", \"--cpu\"]; import comfy_extras.nodes_minimax_h3 as m; assert hasattr(m, \"MiniMaxH3AddGuide\"); print(\"MiniMaxH3AddGuide OK\")"
+          '
       - name: Push
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin

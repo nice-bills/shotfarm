@@ -1022,7 +1022,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"Nosana template id to copy the job definition from (default {DEFAULT_TEMPLATE})")
     up.add_argument("--image", default=None,
                     help="run this container image instead of the template's "
-                         "(e.g. ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-1)")
+                         "(e.g. ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2)")
     up.add_argument("--prefix", default=None, help=f"deployment name prefix (default {DEFAULT_PREFIX})")
     up.add_argument("--offline", action="store_true",
                     help="use nosana/h3-i2v-job.json instead of the live template")
