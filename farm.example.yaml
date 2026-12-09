@@ -1,5 +1,10 @@
 # Copy to farm.yaml and fill in.
 # One entry per running Nosana deployment (its "Service URL").
+#
+# Deploy our image, not nosana/comfyui:2.0.11: the stock image is ComfyUI 0.33.3,
+# which has no MiniMaxH3AddGuide, so the `final` template cannot run on it.
+#   python3 nosana/farm.py up --count 1 --timeout-min 60 \
+#       --image ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2
 endpoints:
   - https://REPLACE-ME-1.node.k8s.prd.nos.ci
   - https://REPLACE-ME-2.node.k8s.prd.nos.ci
@@ -9,11 +14,11 @@ endpoints:
 usd_per_gpu_hour: 0.48
 cold_start_seconds: 240
 
-# ComfyUI workflows exported with "Save (API Format)" and edited to use
-# ShotFarm placeholders. See workflows/README.md.
+# ComfyUI API-format workflows with ShotFarm placeholders. See workflows/README.md.
 templates:
-  image: workflows/h3_t2va_keyframe.json   # {{PROMPT}} {{SEED}} {{WIDTH}} {{HEIGHT}}, length 5
-  i2v:   workflows/h3_i2va.json            # + {{FIRST_FRAME}} {{FRAMES}}
-  fl2v:  workflows/h3_fl2va.json           # + {{FIRST_FRAME}} {{LAST_FRAME}}
-  draft: workflows/h3_i2va_draft.json      # low-res, same template otherwise
-  final: workflows/h3_addguide_final.json  # + {{GUIDE_CLIP}} {{LAST_FRAME}}, length {{FRAMES}}
+  image:        workflows/image.json         # {{PROMPT}} {{SEED}} {{WIDTH}} {{HEIGHT}}, 5 frames
+  i2v:          workflows/i2v.json           # + {{FIRST_FRAME}} {{FRAMES}}
+  fl2v:         workflows/fl2v.json          # + {{LAST_FRAME}}
+  draft:        workflows/draft.json         # i2v, fixed 736x416
+  draft_pinned: workflows/draft_pinned.json  # fl2v, fixed 736x416
+  final:        workflows/final.json         # + {{GUIDE_CLIP}} {{LAST_FRAME}}, length {{FRAMES}}

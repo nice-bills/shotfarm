@@ -1,13 +1,66 @@
 # Workflow templates
 
-ShotFarm drives ComfyUI through its API, so it needs your H3 workflows in **API format**.
+ShotFarm drives ComfyUI through its API, so it needs H3 workflows in **API format**.
+The files here are those workflows. `farm.example.yaml` points at them.
+
+| File | Placeholders | Used by | Graph |
+|---|---|---|---|
+| `image.json` | `{{PROMPT}}` `{{SEED}}` `{{WIDTH}}` `{{HEIGHT}}` | all | 5-frame text-to-video (T2VA). ShotFarm keeps the first frame as a keyframe. |
+| `i2v.json` | + `{{FRAMES}}` `{{FIRST_FRAME}}` | `sequential` | first frame -> clip |
+| `fl2v.json` | + `{{LAST_FRAME}}` | `parallel` | first + last frame -> clip |
+| `draft.json` | `{{PROMPT}}` `{{SEED}}` `{{FRAMES}}` `{{FIRST_FRAME}}` | `draft-parallel` | `i2v` at a fixed 736x416 |
+| `draft_pinned.json` | + `{{LAST_FRAME}}` | `draft-parallel` (edits) | `fl2v` at a fixed 736x416 |
+| `final.json` | `{{PROMPT}}` `{{SEED}}` `{{WIDTH}}` `{{HEIGHT}}` `{{FRAMES}}` `{{GUIDE_CLIP}}` `{{LAST_FRAME}}` | `draft-parallel` | guide clip + its sound at frame 0, animatic frame pinned at the end |
+
+A placeholder that is the entire value becomes a typed value, so numbers stay numbers.
+
+## What every file shares
+
+`UNETLoader` -> `LoraLoaderModelOnly` (8-step turbo) -> `MiniMaxH3SigmaShift` -> `KSampler`,
+conditioned by `MiniMaxH3ImageToVideo`. Then `VAEDecode` + `VAEDecodeAudio` -> `CreateVideo`
+(24 fps, with sound) -> `SaveVideo` (mp4). ShotFarm downloads whatever the `SaveVideo` reports.
+
+Settings: `weight_dtype: default`, `steps: 8`, `cfg: 1.0`, shift 12.0 video / 3.0 audio.
+The negative input is `ConditioningZeroOut` of the positive one. At cfg 1.0 the model never
+evaluates it, but `KSampler` requires it.
+
+The guide clip needs its frames and its sound separately, so `final.json` splits it with
+`GetVideoComponents`:
+
+```
+LoadVideo ({{GUIDE_CLIP}}) -> GetVideoComponents ─┬─ frames -> MiniMaxH3AddGuide(frame_idx 0)
+                                                 └─ audio  ->        (same node, audio_vae)
+LoadImage ({{LAST_FRAME}}) -> MiniMaxH3AddGuide(frame_idx -1) -> KSampler.positive
+```
+
+`EmptyMiniMaxH3LatentAV` is not needed. `MiniMaxH3ImageToVideo` already outputs the AV
+latent (output index 1), and the guide nodes only add to the conditioning. All of them
+must read that same latent.
+
+`MiniMaxH3AddGuide` needs ComfyUI v0.34.0 or newer. The stock `nosana/comfyui:2.0.11`
+image (ComfyUI 0.33.3) does not have it, so `final.json` needs our image:
+`ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2` (see `docs/nosana-first-run.md`).
+
+## Were these run?
+
+**No.** These files have not rendered a single frame on a GPU yet. They are checked
+against `nosana/nodes/object_info-comfyui-0.47.0.json`, the `/object_info` captured from
+a real RTX 5090 deployment on 9 Dec 2026. `tests/test_real_workflows.py` fails if a node
+type, input name, link, output type, model file, enum value or number range is not what
+the node reports. That catches a 400 from `/prompt` without paying for a GPU. It does not
+prove the graphs look right.
+
+Re-capture the catalog after changing the image: `python -m shotfarm check --wait-min 30 --save out/nodes`.
+
+## Exporting your own
 
 1. Open ComfyUI on one of your Nosana H3 deployments (port 8188).
-2. Build the graph by hand or import the community example below. **Do not use ComfyUI's bundled `api_minimax_h3_*` templates**: they call MiniMax's cloud API, not the weights on the node. The node graph is in the readme returned by `https://api.nosana.com/templates/minimax-h3-i2v-32gb`:
-   `UNETLoader → LoraLoaderModelOnly → ModelSamplingMiniMaxH3 → KSampler → VAEDecode + VAEDecodeAudio → CreateVideo (24 fps) → SaveVideo`, conditioned by the `MiniMax H3 Image to Video` node.
-3. Use `weight_dtype: default`, the 8-step turbo LoRA and cfg 1.0.
-4. Settings → enable dev mode, then **Workflow → Export (API)**.
-5. In the JSON, replace values with placeholders:
+2. Build the graph by hand. **Do not use ComfyUI's bundled `api_minimax_h3_*` templates**:
+   they call MiniMax's cloud API, not the weights on the node.
+3. Settings -> enable dev mode, then **Workflow -> Export (API)**.
+4. In the JSON, replace values with the placeholders in the table above.
+5. Run `python -m shotfarm check` after exporting. It reports any node a template needs
+   that the deployment lacks.
 
 | Placeholder | Meaning |
 |---|---|
@@ -20,20 +73,25 @@ ShotFarm drives ComfyUI through its API, so it needs your H3 workflows in **API 
 | `{{LAST_FRAME}}` | Uploaded last-frame image name (fl2v / final) |
 | `{{GUIDE_CLIP}}` | Uploaded 22-frame MP4 with sound (LoadVideo node; final only) |
 
-A placeholder that is the entire value becomes a typed value (numbers stay numbers).
+Every template must run on the **Image to Video variant**. The Nosana variants ship one
+diffusion model each (FL2VA or Ref2VA), so a Ref2VA `final` would need a second pool of nodes.
 
-Files needed for each strategy:
+## Unverified
 
-- `sequential`: `image`, `i2v`
-- `parallel`: `image`, `fl2v`
-- `draft-parallel`: `image`, `draft`, `fl2v`, `final`
+Guesses or defaults that only a real run can settle. Each one is a single value, so a fix
+is one edit and no code change.
 
-Every template must run on the **Image to Video variant**. The Nosana variants ship one diffusion model each (FL2VA or Ref2VA), so a Ref2VA `final` would need a second pool of nodes.
-
-- `image`: the template has **no image model**. Use a 5-frame T2VA graph (`length` 5); ShotFarm extracts the first frame. Or add an image model to your own job definition.
-- `draft`: same graph as `i2v` at lower `{{WIDTH}}`/`{{HEIGHT}}` values fixed in the JSON, such as 736x416 (0.3 MP).
-- `final`: `LoadVideo {{GUIDE_CLIP}}` into `MiniMaxH3AddGuide` with `frame_idx` 0 for frames and audio, then a second `MiniMaxH3AddGuide` with `{{LAST_FRAME}}` at `frame_idx` -1, with `length` set to `{{FRAMES}}`. Node docs: <https://github.com/Comfy-Org/ComfyUI/pull/15439>. Its example workflow is `video_minimax_h3_r2v_addguides_v1.json`.
-
-Run `python -m shotfarm check` after exporting. It reports any node a template needs that the deployment lacks.
-
-Real exported templates will be committed here after the first Nosana run.
+- **Sampler:** `res_multistep`. The Nosana readme says `KSampler` but not which sampler.
+  `res_multistep` is what Comfy-Org's own H3 benchmark workflow uses (`benchmarks/video_minimax_h3_t2v.json`).
+- **Scheduler:** `simple`, also from that benchmark. `KSampler` + `simple` is not the same
+  code path as the benchmark's `SamplerCustomAdvanced` + `BasicScheduler`.
+- **Shift:** 12.0 / 3.0 are `MiniMaxH3SigmaShift`'s own defaults and what the Nosana readme
+  quotes. Set explicitly here so a default change cannot move them.
+- **Audio wiring in `final`:** `LoadVideo` -> `GetVideoComponents` -> `AddGuide.image` +
+  `AddGuide.audio`. The node signatures allow it and the PR describes a clip with its
+  soundtrack, but the PR's example workflow has no video input, so this combination has
+  not been run. If it fails, the fallback is to anchor frames only and lose guide sound.
+- **Bit depth 8 / sRGB / codec `none` in `CreateVideo`:** copied from the benchmark workflow.
+- **Long segments:** a 15 s final segment is 362 + 17 = 379 frames, past the 362-frame range
+  MiniMax trained on. Nothing here stops it and no run has tried it. Shorten the segment
+  or accept untested length.
