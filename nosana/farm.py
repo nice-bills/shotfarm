@@ -312,10 +312,18 @@ def plan_up(count: int, start_index: int, prefix: str, run_id: str, market: dict
     return bodies
 
 
+# Nosana network fee from 10 Dec 2026: 10% on top of the job price, paid by the
+# poster. The fee for the full timeout is escrowed up front.
+NETWORK_FEE = 0.10
+# Market timeout limit from 10 Dec 2026 (longer jobs fail with JobTimeoutTooLarge).
+MAX_TIMEOUT_MIN = 12 * 60
+
+
 def estimate_usd(count: int, timeout_min: int, usd_per_hour: float | None) -> float | None:
+    """Worst case: every GPU runs to its timeout, plus the network fee."""
     if usd_per_hour is None:
         return None
-    return count * (timeout_min / 60.0) * usd_per_hour
+    return count * (timeout_min / 60.0) * usd_per_hour * (1 + NETWORK_FEE)
 
 
 # --------------------------------------------------------------------------- #
@@ -363,6 +371,9 @@ def print_ids(ids: list[str]) -> None:
 # up
 # --------------------------------------------------------------------------- #
 def cmd_up(a) -> int:
+    if not 1 <= a.timeout_min <= MAX_TIMEOUT_MIN:
+        log(f"refusing: --timeout-min must be 1..{MAX_TIMEOUT_MIN} (Nosana market limit)")
+        return 2
     offline = a.dry_run or a.offline
     prefix = a.prefix or DEFAULT_PREFIX
     state = load_state(a.state)

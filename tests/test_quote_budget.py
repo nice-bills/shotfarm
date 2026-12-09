@@ -104,11 +104,11 @@ def test_quote_math_and_tokens(fixed_prices):
 
     # One GPU: 240 s boot + 24 x 120 s render.
     assert seq["wall_seconds"] == pytest.approx(3120)
-    assert seq["usd"] == pytest.approx(3120 / 3600 * 0.48, abs=1e-4)
+    assert seq["usd"] == pytest.approx(3120 / 3600 * 0.48 * 1.1, abs=1e-4)
     # Four GPUs: six batches, and every node pays its own boot.
     assert par["wall_seconds"] == pytest.approx(960)
     assert par["gpu_seconds"] == pytest.approx(4 * 240 + 2880)
-    assert par["usd"] == pytest.approx(3840 / 3600 * 0.48, abs=1e-4)
+    assert par["usd"] == pytest.approx(3840 / 3600 * 0.48 * 1.1, abs=1e-4)
     assert par["nos"] == pytest.approx(par["usd"] / 0.25, rel=1e-3)
     assert par["ar"] == pytest.approx(par["usd"] / 5.0, rel=1e-3)
 
@@ -131,7 +131,7 @@ def test_quote_bills_every_node_through_the_serial_draft(fixed_prices):
     par, draft = q["strategies"]["parallel"], q["strategies"]["draft-parallel"]
     # `farm up` boots all eight nodes at once, so the seven waiting for the animatic still bill.
     assert draft["gpu_seconds"] == pytest.approx(par["gpu_seconds"] + 8 * 720)
-    assert draft["usd"] == pytest.approx((par["gpu_seconds"] + 8 * 720) / 3600 * 0.48, abs=1e-4)
+    assert draft["usd"] == pytest.approx((par["gpu_seconds"] + 8 * 720) / 3600 * 0.48 * 1.1, abs=1e-4)
 
 
 def test_quote_never_rents_more_nodes_than_shots(fixed_prices):

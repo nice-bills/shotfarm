@@ -22,6 +22,9 @@ class PriceError(ValueError):
     """A ticker could not be read. The quote falls back to USD only."""
 
 
+NOSANA_NETWORK_FEE = 0.10
+
+
 def fetch_prices(
     symbols: tuple[str, ...] | list[str] = DEFAULT_SYMBOLS,
     base_url: str = MEXC_BASE,
@@ -295,7 +298,8 @@ def _cost_cell(
     prices: dict[str, float],
 ) -> dict:
     """One row of the comparison table: time, USD, and the same money in tokens."""
-    usd = gpu_seconds / 3600.0 * usd_per_gpu_hour
+    # Nosana adds a 10% network fee on top of the job price (from 10 Dec 2026).
+    usd = gpu_seconds / 3600.0 * usd_per_gpu_hour * (1 + NOSANA_NETWORK_FEE)
     tokens = {}
     for sym, price in prices.items():
         if price > 0:

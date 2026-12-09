@@ -19,7 +19,7 @@ import yaml
 from . import manifest, media
 from .budget import Budget, BudgetExceeded
 from .comfy import ComfyClient
-from .quote import quote, recommend_gpus
+from .quote import NOSANA_NETWORK_FEE, quote, recommend_gpus
 from .store import LocalStore, NullStore, Store
 from .storyboard import load
 from .strategies import STRATEGIES, Renderer, Templates, finish
@@ -72,7 +72,8 @@ def _budget(cfg: dict, gpus: int) -> Budget | None:
     max_usd = cfg.get("max_usd")
     if max_usd is None:
         return None
-    usd = float(cfg.get("usd_per_gpu_hour", 0.48))
+    # The cap counts Nosana's 10% network fee, so it limits what is actually paid.
+    usd = float(cfg.get("usd_per_gpu_hour", 0.48)) * (1 + NOSANA_NETWORK_FEE)
     budget = Budget(float(max_usd), usd, float(cfg.get("cold_start_seconds", 240)))
     try:
         for _ in range(gpus):

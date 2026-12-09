@@ -238,3 +238,9 @@ choice: FL2VA weights only, which is what first/last-frame pinning needs).
    deployments stayed unhealthy instead of silently substituting a market.
 5. Cold start (~4 min, 44–55 GB of weights) — from `nosana/README.md`, not
    re-measured.
+
+## Program upgrade, 10 Dec 2026 (email from Nosana to hackathon builders)
+
+- We call the REST deployments API, not `@nosana/kit`, so the kit 2.27.0 upgrade needs no change here.
+- A 10% network fee is added on top of the job price. The fee for the full timeout is escrowed up front; only time used is charged. `farm.py` cost guard, `quote` and the `max_usd` cap all include it.
+- A job's timeout can't exceed the market limit (12 h now). `farm.py up` refuses `--timeout-min` above 720.
