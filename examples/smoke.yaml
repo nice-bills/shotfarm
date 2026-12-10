@@ -1,0 +1,21 @@
+# Smallest real test of the method: 2 segments, one join. Segment 1 starts from a
+# 22-frame guide clip cut from the draft, so it exercises final.json's AddGuide audio path.
+title: "Lighthouse smoke test"
+style: "Cinematic live-action, 35mm film grain, overcast coastal light, restrained camera movement."
+seed: 42
+width: 1280
+height: 768
+fps: 24
+
+keyframes:
+  - "Wide shot of a lone stone lighthouse on a cliff at dusk, storm clouds gathering."
+  - "An old keeper in a wool coat at the lighthouse doorway, lantern in hand."
+  - "The keeper climbing a spiral iron staircase, lantern swinging."
+
+segments:
+  - prompt: "Slow push-in toward the lighthouse as the first raindrops fall; the keeper's silhouette appears in the doorway."
+    audio: "Wind rising, waves crashing on rocks below, distant thunder."
+    seconds: 4
+  - prompt: "The keeper turns and starts up the spiral staircase, lantern swinging, shadows turning on the walls."
+    audio: "Heavy boots on iron steps, rain against the windows."
+    seconds: 4

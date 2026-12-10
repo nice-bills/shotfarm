@@ -21,6 +21,7 @@ draft_then_parallel ShotFarm's method. A cheap low-res, low-step sequential
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -192,7 +193,12 @@ class Renderer:
         def produce() -> Path:
             out = self._run(endpoint, template, dict(values), uploads, self.dir / tag / f"seg_{seg.index:03d}.mp4")
             # Frame count, not seconds: 22/24 s cut by time loses 23 frames.
-            return media.trim_frames(out, GUIDE_FRAMES, self.sb.fps) if "GUIDE_CLIP" in uploads else out
+            if "GUIDE_CLIP" not in uploads:
+                return out
+            # Keep what the model made under the guide too: it is the only way to see
+            # whether the guide took.
+            shutil.copyfile(out, out.with_suffix(".raw.mp4"))
+            return media.trim_frames(out, GUIDE_FRAMES, self.sb.fps)
 
         return self.cache.node(kind or _KIND[template], recipe, parents, produce)
 
@@ -330,12 +336,14 @@ def _final_pass(r: Renderer, endpoints: list[str], drafts: list[tuple[str, Path]
             pieces = []
             for n, (j, ls, dur) in enumerate(wins):
                 ls = min(ls, max(real[j] - dur, 0))
+                # Upscaled to the final's size: a 640x384 guide in a 1280x768 shot was ignored
+                # on the first real run (docs/nosana-first-run.md, run 4).
                 pieces.append(media.cut_frames(drafts[j][1], dest if len(wins) == 1 else dest.with_suffix(f".{n}.mp4"),
-                                               ls, dur, fps))
+                                               ls, dur, fps, size=(r.sb.width, r.sb.height)))
             return pieces[0] if len(pieces) == 1 else media.stitch(pieces, dest)
 
         return r.cache.node("anchor_guide",
-                            {"op": "cut_frames", "fps": fps, "windows": [[ls, d] for _, ls, d in wins]},
+                            {"op": "cut_frames", "fps": fps, "size": [r.sb.width, r.sb.height], "windows": [[ls, d] for _, ls, d in wins]},
                             [drafts[j][0] for j, _, _ in wins], produce)
 
     keys: dict[int, dict[str, str]] = {}

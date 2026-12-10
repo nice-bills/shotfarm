@@ -31,3 +31,17 @@ The final pass of draft-then-parallel needs `MiniMaxH3AddGuide` (guide clip at t
 - Inputs as seen on the node (full list in `nosana/nodes/object_info-comfyui-0.47.0.json`):
   - `MiniMaxH3AddGuide`: required `positive`, `latent`, `frame_idx`; optional `vae`, `audio_vae`, `image`, `audio`.
   - `MiniMaxH3ImageToVideo`: required `clip`, `vae`, `prompt`, `width`, `height`, `length`; optional `first_frame`, `last_frame`.
+
+## Run 4: first real film, one RTX 5090, 16 minutes, about $0.13 (10 Dec)
+- Deployment `AspGSbUWcsLaYJhDSgAyPNoobknrAQGMukcSvRyVm2pq`, our image by digest, timeout 60 min, stopped by `farm.py down` at 16 min.
+- `shotfarm check --wait-min 15`: healthy 6.8 min after the deployment was created.
+- `shotfarm render examples/smoke.yaml --strategy draft-parallel` (2 shots of 4 s, 1280x768): **every workflow ran first time, no ComfyUI errors.** 10 nodes, 380 s wall: draft pass 82 s (2 shots at 640x384, about 41 s each), final pass 296 s (2 shots at 1280x768, about 148 s each). Output 8.7 s, 209 frames, stereo audio.
+- What worked:
+  - The draft. Shot 2's draft continues shot 1 with no visible join: a push-in from the wide lighthouse to the keeper in the lamp room. ![draft 1](img/run4/draft1.png)
+  - The tail pin. The final of shot 2 ends on the pinned frame (left of this strip; middle and right are the head anchors). ![anchors](img/run4/anchors.png)
+  - The guide clip was exactly 22 frames with audio, and `LoadVideo -> GetVideoComponents -> MiniMaxH3AddGuide` (images and audio) was accepted.
+- What did not: **the head guide had no visible effect.** The guide shows the wide exterior ![guide](img/run4/guide.png) but the final of shot 2 starts inside the lamp room ![final 2](img/run4/seg1.png) so the join is a hard cut: `video_jump` 26.4 (1 = smooth), `audio_jump_db` +10.2.
+- Two suspects, both fixed in code before the next run:
+  1. The guide was cut from the 640x384 draft and fed to a 1280x768 final. It is now upscaled to the final's size.
+  2. We kept only the trimmed final, so the frames generated under the guide were thrown away and we cannot tell whether H3 followed the guide and then cut, or ignored it. The untrimmed render is now kept as `seg_NNN.raw.mp4`.
+- If an upscaled guide still does not take, the next things to try are a longer guide (39 frames) and a prompt that describes the continuing shot rather than the new one.

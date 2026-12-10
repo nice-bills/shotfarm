@@ -109,6 +109,13 @@ def test_draft_parallel_guides_segments_and_cuts_the_guide(nodes, tmp_path):
     # rounded 22/24 s up and left base - 6, which shifted every anchor after it.
     assert media.frame_count(sb.segments[1].guide_clip) == 22
     assert media.frame_count(res["clips"][1]) == 119
+    # The guide is at the final's size, not the draft's (run 4: a draft-size guide was ignored).
+    wh = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                         "stream=width,height", "-of", "csv=p=0", sb.segments[1].guide_clip],
+                        capture_output=True, text=True, check=True).stdout.strip()
+    assert wh == f"{sb.width},{sb.height}"
+    # The untrimmed render is kept next to the trimmed one, to see what the guide frames became.
+    assert Path(res["clips"][1]).with_suffix(".raw.mp4").exists()
 
 
 def test_draft_parallel_warns_when_a_draft_is_not_the_nominal_length(nodes, tmp_path):

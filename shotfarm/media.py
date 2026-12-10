@@ -59,19 +59,21 @@ def extract_frame_at(clip: str | Path, frame: int, dest: str | Path) -> Path:
 
 
 def cut_frames(clip: str | Path, dest: str | Path, start_frame: int,
-               frames: int | None = None, fps: int = 24) -> Path:
+               frames: int | None = None, fps: int = 24,
+               size: tuple[int, int] | None = None) -> Path:
     """Cut whole frames out of video and audio.
 
     By frame index, not by seconds: 22/24 s rounded to milliseconds is cut as 23
     frames, so a 22-frame guide leaves every guided shot one frame short. Audio is
     trimmed by sample instead, at the same 32 kHz the model generates, so sound
-    stays in sync.
+    stays in sync. ``size`` rescales the frames (a draft guide fed to a full-size final).
     """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     start_frame = max(int(start_frame), 0)
     args = ["ffmpeg", "-y", "-v", "error", "-i", str(clip),
-            "-vf", f"select=gte(n\\,{start_frame}),setpts=N/FRAME_RATE/TB"]
+            "-vf", f"select=gte(n\\,{start_frame}),setpts=N/FRAME_RATE/TB"
+                   + (f",scale={size[0]}:{size[1]}:flags=lanczos" if size else "")]
     if has_audio(clip):
         af = f"aresample={SR},atrim=start_sample={round(start_frame / fps * SR)}"
         if frames:

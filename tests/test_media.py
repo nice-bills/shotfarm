@@ -40,6 +40,14 @@ def test_cut_frames_is_exact(clip, tmp_path):
     assert media.has_audio(out)
 
 
+def test_cut_frames_can_rescale(clip, tmp_path):
+    out = media.cut_frames(clip, tmp_path / "big.mp4", 0, 22, size=(640, 384))
+    wh = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                         "stream=width,height", "-of", "csv=p=0", str(out)],
+                        capture_output=True, text=True, check=True).stdout.strip()
+    assert wh == "640,384" and media.frame_count(out) == 22 and media.has_audio(out)
+
+
 def test_cut_by_seconds_snaps_to_a_whole_frame(clip, tmp_path):
     # 22/24 s is 0.917 s once rounded to milliseconds; a time cut used to emit 23 frames.
     out = media.cut(clip, tmp_path / "c.mp4", 0.0, 22 / 24)
