@@ -145,8 +145,10 @@ def test_check_flags_missing_method_nodes_and_saves_object_info(tmp_path, capsys
         assert len(saved) == 1 and "TextEncode" in json.loads(saved[0].read_text())
 
         # farm.yaml can name the nodes it needs; then a node that has them passes.
+        # (no templates, so check still exits 1, but the node itself is healthy)
         farm = _farm(tmp_path, [node], templates={}, required_nodes=["TextEncode"])
-        cli.main(["check", "--farm", str(farm)])
+        with pytest.raises(SystemExit):
+            cli.main(["check", "--farm", str(farm)])
         assert "1/1 nodes healthy" in capsys.readouterr().out
     finally:
         node.close()
@@ -257,11 +259,13 @@ def test_check_fails_when_a_template_path_is_missing(tmp_path, capsys):
         node.close()
 
 
-def test_check_warns_when_no_templates_are_configured(tmp_path, capsys):
+def test_check_fails_when_no_templates_are_configured(tmp_path, capsys):
     node = MockNode()
     try:
         farm = _farm(tmp_path, [node], required_nodes=["TextEncode"], templates={})
-        cli.main(["check", "--farm", str(farm)])
+        with pytest.raises(SystemExit) as e:
+            cli.main(["check", "--farm", str(farm)])
+        assert e.value.code == 1
         out = capsys.readouterr().out
         assert "no templates configured: render will fail" in out
         assert "1/1 nodes healthy" in out

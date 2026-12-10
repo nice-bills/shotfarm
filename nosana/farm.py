@@ -600,6 +600,10 @@ def _up_create_and_wait(a, api: Api, state: dict, run_id: str, prefix: str, mark
         save_state(a.state, state)
         if not pending or time.monotonic() > deadline:
             break
+        if failed and not a.keep_partial:
+            # Everything gets stopped below anyway; waiting only bills the healthy GPUs.
+            log("a deployment failed: stopping the run now instead of waiting out --wait-min")
+            break
         time.sleep(a.poll_seconds)
 
     # Money safety: a half-broken run is not worth the credits. Unless the
@@ -617,9 +621,10 @@ def _up_create_and_wait(a, api: Api, state: dict, run_id: str, prefix: str, mark
 
     if partial and kept:
         log(f"{len(kept)} healthy deployment(s) are still billing; run `down` when done")
-    if partial and not a.keep_partial and healthy:
-        log(f"{len(healthy)} healthy deployment(s) are being stopped too: a run with any "
-            "failure is stopped in full (pass --keep-partial to keep them billing)")
+    others = len(healthy) + (len(pending) if failed else 0)
+    if partial and not a.keep_partial and others:
+        log(f"{others} other deployment(s) (healthy or still starting) are being stopped too: "
+            "a run with any failure is stopped in full (pass --keep-partial to keep them billing)")
 
     if failed:
         log(f"{len(failed)} deployment(s) failed on Nosana and are being stopped now:")

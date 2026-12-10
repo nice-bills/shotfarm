@@ -25,11 +25,13 @@ from urllib.parse import parse_qs, urlparse
 
 class MockNode:
     def __init__(self, render_seconds: float = 0.5, fail_first: int = 0,
-                 reject_first: int = 0, exec_error_first: int = 0):
+                 reject_first: int = 0, exec_error_first: int = 0,
+                 exec_error_text: str = "simulated shape mismatch in KSampler"):
         self.render_seconds = render_seconds
         self.fail_first = fail_first          # first N /prompt calls answer 500 (a node problem)
         self.reject_first = reject_first      # first N answer 400 with node_errors (a bad workflow)
         self.exec_error_first = exec_error_first  # first N run, then report an execution error
+        self.exec_error_text = exec_error_text
         self.dir = Path(tempfile.mkdtemp(prefix="mocknode_"))
         self.history: dict[str, dict] = {}
         self.prompts = 0
@@ -94,7 +96,7 @@ class MockNode:
                         node.history[pid] = {
                             "status": {"status_str": "error", "completed": False, "messages": [[
                                 "execution_error", {"node_id": "9", "node_type": "KSampler",
-                                                    "exception_message": "simulated CUDA out of memory"}]]},
+                                                    "exception_message": node.exec_error_text}]]},
                             "outputs": {},
                         }
                         return self._send(200, json.dumps({"prompt_id": pid}).encode())

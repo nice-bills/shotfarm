@@ -40,6 +40,16 @@ def _execution_error_text(status: dict) -> str:
     return json.dumps(status, sort_keys=True)[:2000]
 
 
+NODE_TROUBLE = ("out of memory", "outofmemory", "cuda", "cudnn", "cublas", "interrupt",
+                "device-side", "nccl", "hip error")
+
+
+def is_node_trouble(text: str) -> bool:
+    """True when an execution error is the machine's fault, so a retry elsewhere can work."""
+    t = text.lower()
+    return any(k in t for k in NODE_TROUBLE)
+
+
 class ComfyClient:
     def __init__(self, base_url: str, timeout: float = 30.0):
         self.base = base_url.rstrip("/")
@@ -126,8 +136,13 @@ class ComfyClient:
                 entry = hist[prompt_id]
                 status = entry.get("status", {})
                 if status.get("status_str") == "error":
+                    text = _execution_error_text(status)
+                    if is_node_trouble(text):
+                        # Out of memory, a CUDA fault or an interrupt belongs to this
+                        # machine, not the graph: another node may well finish it.
+                        raise ComfyError(f"prompt {prompt_id} failed on {self.base}: {text}")
                     # The node ran the graph and raised; the same graph raises on every node.
-                    raise ComfyFatal(f"prompt {prompt_id} failed: {_execution_error_text(status)}")
+                    raise ComfyFatal(f"prompt {prompt_id} failed: {text}")
                 if entry.get("outputs"):
                     return entry["outputs"]
             time.sleep(poll)

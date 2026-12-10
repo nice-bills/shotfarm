@@ -84,7 +84,7 @@ Seam metrics: `video_jump` = pixel change across the join ÷ median in-clip fram
 - Test these risks on one node before scaling up.
 - The templates in `tests/templates/` are mocks with a fake top-level `"meta"` key that real workflows don't have. Real node names are in `workflows/README.md`, but no real workflow has run yet.
 - Nosana's H3 template has one model per variant and no image model. Use the Image to Video variant everywhere; Ref2VA can't pin frames anyway.
-- `nosana/comfyui:2.0.11` (ComfyUI 0.33.3) lacks `MiniMaxH3AddGuide`; use our image `ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2` via `farm.py up --image` (verified on a Nosana 5090, 9 Dec). See docs/nosana-first-run.md. Credit-paid Nosana jobs need a timeout >= 50 min; models take ~7 min to load.
+- `nosana/comfyui:2.0.11` (ComfyUI 0.33.3) lacks `MiniMaxH3AddGuide`; use our image `ghcr.io/nice-bills/shotfarm-comfyui@sha256:96d51541a6b8ead6803c8a7db93608c011ee6c2b9ac1224b85c17fdf739691db` (tag 0.47.0-2) via `farm.py up --image` (verified on a Nosana 5090, 9 Dec). See docs/nosana-first-run.md. Credit-paid Nosana jobs need a timeout >= 50 min; models take ~7 min to load.
 - Pinned low-res animatic frames may flash soft at joins.
 - The draft pass is serial (Amdahl). Measure how much faster a low-res/turbo-LoRA draft really is.
 - Nosana said in Sept 2026 that RTX 4090/5090 demand exceeds supply, so 8 × 5090 at once may not be available. RTX PRO 6000 is the fallback.

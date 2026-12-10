@@ -39,7 +39,7 @@ must read that same latent.
 
 `MiniMaxH3AddGuide` needs ComfyUI v0.34.0 or newer. The stock `nosana/comfyui:2.0.11`
 image (ComfyUI 0.33.3) does not have it, so `final.json` needs our image:
-`ghcr.io/nice-bills/shotfarm-comfyui:0.47.0-2` (see `docs/nosana-first-run.md`).
+`ghcr.io/nice-bills/shotfarm-comfyui@sha256:96d51541a6b8ead6803c8a7db93608c011ee6c2b9ac1224b85c17fdf739691db` (tag 0.47.0-2) (see `docs/nosana-first-run.md`).
 
 ## Were these run?
 

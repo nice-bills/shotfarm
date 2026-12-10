@@ -853,13 +853,24 @@ def test_partial_failure_stops_every_deployment_from_the_run(fake, tmp_path):
     assert r.returncode == 2, r.stdout + r.stderr
     ids = ids_in(r.stdout)
     assert len(ids) == 2
-    assert "healthy" in r.stdout, "the second deployment did come online"
     assert "still billing" not in r.stdout
     assert "pass --keep-partial" in r.stdout
     assert wait_for(lambda: all_stopped(srv, ids)), [srv.get(i) for i in ids]
     assert sorted(srv.stop_calls) == sorted(ids)
     # No dead endpoint is left in farm.yaml either.
     assert yaml.safe_load((tmp_path / "farm.yaml").read_text())["endpoints"] == []
+
+
+def test_one_failed_deployment_ends_the_wait_early(fake, tmp_path):
+    """Without --keep-partial everything is stopped anyway, so waiting only bills the others."""
+    srv = fake(never_ready=True, fail_suffixes=("-2",), fail_errors=[PARTIAL_MSG, PARTIAL_MSG])
+    t0 = time.monotonic()
+    r = run(["up", "--count", "2", "--wait-min", "5", "--poll-seconds", "0.02"], srv, tmp_path,
+            timeout=60)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert time.monotonic() - t0 < 30, "waited out --wait-min after a failure"
+    assert sorted(srv.stop_calls) == sorted(ids_in(r.stdout))
+    assert "1 other deployment(s)" in r.stdout and "pass --keep-partial" in r.stdout
 
 
 def test_keep_partial_leaves_the_healthy_deployment_billing_and_says_so(fake, tmp_path):

@@ -29,7 +29,7 @@ from typing import Callable
 from . import media
 from .budget import Budget
 from .cache import Cache
-from .comfy import ComfyClient
+from .comfy import ComfyClient, ComfyFatal
 from .graph import template_hash
 from .quote import NOSANA_NETWORK_FEE
 from .scheduler import Job, RunResult, run_pool
@@ -115,9 +115,9 @@ def check_guide_clip(path: str | Path, fps: int = 24) -> None:
     """
     frames = media.frame_count(path, fps)
     if frames != GUIDE_FRAMES:
-        raise ValueError(f"guide clip {path} has {frames} video frames, not {GUIDE_FRAMES}")
+        raise ComfyFatal(f"guide clip {path} has {frames} video frames, not {GUIDE_FRAMES}")
     if not media.has_audio(path):
-        raise ValueError(f"guide clip {path} has no audio stream: the guided shot would lose its sound")
+        raise ComfyFatal(f"guide clip {path} has no audio stream: the guided shot would lose its sound")
 
 
 class Renderer:

@@ -185,15 +185,33 @@ def test_execution_error_is_fatal_and_carries_the_node_message():
     node = MockNode(exec_error_first=99)
     try:
         c = ComfyClient(node.url)
-        with pytest.raises(ComfyFatal, match="simulated CUDA out of memory"):
+        with pytest.raises(ComfyFatal, match="simulated shape mismatch in KSampler"):
             c.wait(c.queue({"meta": {}}), poll=0)
         msgs = []
         res = run_pool([Job(f"j{i}", _render_job) for i in range(2)], [node.url], log=msgs.append)
         assert node.prompts == 2, "the fatal job was retried instead of failing once"
-        assert "simulated CUDA out of memory" in res.failed["j0"]
+        assert "simulated shape mismatch in KSampler" in res.failed["j0"]
         assert not any(m.startswith("[retry]") for m in msgs)
     finally:
         node.close()
+
+
+def test_out_of_memory_is_node_trouble_and_retried_elsewhere():
+    """OOM, CUDA faults and interrupts belong to one machine: another node may finish the job."""
+    bad = MockNode(exec_error_first=99, exec_error_text="CUDA out of memory. Tried to allocate 2 GiB")
+    good = MockNode()
+    try:
+        c = ComfyClient(bad.url)
+        with pytest.raises(ComfyError) as e:
+            c.wait(c.queue({"meta": {}}), poll=0)
+        assert not isinstance(e.value, ComfyFatal)
+        msgs = []
+        res = run_pool([Job("j0", _render_job)], [bad.url, good.url], log=msgs.append)
+        assert not res.failed, res.failed
+        assert good.prompts >= 1
+    finally:
+        bad.close()
+        good.close()
 
 
 def test_one_broken_workflow_does_not_knock_out_the_pool():
@@ -230,14 +248,14 @@ def test_a_good_guide_clip_passes_the_guard(tmp_path):
 
 def test_a_guide_clip_of_the_wrong_length_is_refused(tmp_path):
     short = _clip(tmp_path / "short.mp4", GUIDE_FRAMES - 2)
-    with pytest.raises(ValueError, match=f"has {GUIDE_FRAMES - 2} video frames, not {GUIDE_FRAMES}"):
+    with pytest.raises(ComfyFatal, match=f"has {GUIDE_FRAMES - 2} video frames, not {GUIDE_FRAMES}"):
         check_guide_clip(short)
 
 
 def test_a_guide_clip_without_sound_is_refused(tmp_path):
     silent = _clip(tmp_path / "silent.mp4", GUIDE_FRAMES, audio=False)
     assert not media.has_audio(silent)
-    with pytest.raises(ValueError, match="no audio stream"):
+    with pytest.raises(ComfyFatal, match="no audio stream"):
         check_guide_clip(silent)
 
 
@@ -248,7 +266,7 @@ def test_the_final_pass_checks_the_guide_before_uploading_or_sampling(tmp_path):
         seg = sb.segments[1]
         seg.guide_clip = str(_clip(tmp_path / "bad.mp4", GUIDE_FRAMES - 1))
         seg.frames = 141
-        with pytest.raises(ValueError, match="not 22"):
+        with pytest.raises(ComfyFatal, match="not 22"):
             Renderer(sb, TEMPLATES, tmp_path).segment_node(node.url, seg, "final", "final")
         assert node.prompts == 0, "the guide was uploaded and sampled before it was checked"
     finally:

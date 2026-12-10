@@ -207,7 +207,7 @@ def cmd_check(a):
     print(f"{ok}/{len(endpoints)} nodes healthy")
     if problems:
         print(f"{len(problems)} template path(s) broken: render will fail until they are fixed")
-    return 1 if problems or ok != len(endpoints) else 0
+    return 1 if problems or warnings or ok != len(endpoints) else 0
 
 
 def cmd_render(a):
